@@ -35,7 +35,6 @@ Suggests:
     SeuratObject (>= 5.0.0),
     SingleCellExperiment,
     SummarizedExperiment,
-    BPCells,
     harmony,
     UCell,
     RcppParallel,
