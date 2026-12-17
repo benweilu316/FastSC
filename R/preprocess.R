@@ -1,0 +1,217 @@
+#' Zero-Dense Preprocessing, HVG Selection, Covariate Regression & Randomized SVD
+#'
+#' Performs end-to-end single-cell normalization (`"sct"` analytical Negative
+#' Binomial Pearson residuals or `"lognorm"` exact Seurat VST), highly variable
+#' gene selection, optional exact zero-dense covariate regression
+#' (`vars.to.regress` via Frisch-Waugh-Lovell low-rank orthogonal projection),
+#' and randomized SVD using pure-C++ CholeskyQR2 stabilization. Also returns
+#' exact statistical leverage scores (`||V_j||_2^2`) at zero extra cost.
+#'
+#' @param obj A `Seurat`, `SingleCellExperiment`, `dgCMatrix`, or list of
+#'   `dgCMatrix` count layers.
+#' @param assay Assay name (default `"RNA"`).
+#' @param mode Normalization model: `"sct"` (analytical NB Pearson residuals)
+#'   or `"lognorm"` (LogNormalize + exact Seurat VST).
+#' @param theta_mode Overdispersion model for `"sct"`: `"gene_nb"` (LOESS-regularized
+#'   gene-wise MoM NB theta) or `"fixed_100"` (Lause-Berens-Kobak analytic theta = 100).
+#' @param robust_loess Logical; if `TRUE` (default), uses Tukey biweight
+#'   (`family = "symmetric"`) LOESS when regularizing NB theta to resist extreme
+#'   outlier genes.
+#' @param vars.to.regress Optional character vector of metadata column names
+#'   (for `Seurat` / `SingleCellExperiment`) or a numeric matrix/data.frame of
+#'   cell-level covariates (`N x P`) to regress out exactly in zero-dense SVD
+#'   space without dense matrix materialization.
+#' @param scale_after_regress Logical; if `TRUE` (default), rescales each gene's
+#'   post-regression residuals to unit variance (matching `Seurat::ScaleData`).
+#' @param n_hvg Number of highly variable genes (default `2000L`).
+#' @param npcs Number of principal components to compute (default `50L`).
+#' @param q_iter Number of randomized SVD power iterations (default `3L`).
+#' @param reduction_name Reduction name when returning a `DimReduc` (default `"pca"`).
+#' @param threads Optional OpenMP thread count.
+#' @param seed Random seed for reproducible randomized SVD.
+#' @return A list containing `embeddings`, `loadings`, `stdev`, `leverage_score`,
+#'   `hvg`, `hvg_score`, `cell_umi`, `theta`, `timings`, and (when `SeuratObject`
+#'   is installed) `dimreduc`.
+#' @export
+fastsc_norm_hvg_pca <- function(obj,
+                                assay = "RNA",
+                                mode = c("sct", "lognorm"),
+                                theta_mode = c("gene_nb", "fixed_100"),
+                                robust_loess = TRUE,
+                                vars.to.regress = NULL,
+                                scale_after_regress = TRUE,
+                                n_hvg = 2000L,
+                                npcs = 50L,
+                                q_iter = 3L,
+                                reduction_name = "pca",
+                                threads = NULL,
+                                seed = 42L) {
+  mode <- match.arg(mode)
+  theta_mode <- match.arg(theta_mode)
+  t_all <- proc.time()[3]
+
+  counts_list <- fastsc_get_counts_list(obj, assay = assay)
+  genes <- attr(counts_list, "genes")
+  cells <- attr(counts_list, "cells")
+  used_assay <- attr(counts_list, "assay")
+  G <- length(genes)
+  N <- length(cells)
+  npcs <- min(as.integer(npcs), G - 1L, N - 1L)
+
+  th_lat <- fastsc_threads(threads, track = "latency", n_cells = N)
+  th_cmp <- fastsc_threads(threads, track = "compute", n_cells = N)
+
+  # Prepare optional covariate design matrix (N x P double) for FWL zero-dense regression
+  cov_mat <- matrix(numeric(0), nrow = 0L, ncol = 0L)
+  if (!is.null(vars.to.regress) && length(vars.to.regress) > 0L) {
+    if (is.character(vars.to.regress)) {
+      md <- .fastsc_get_metadata(obj, cells = cells)
+      if (is.null(md)) stop("vars.to.regress as column names requires a Seurat or SingleCellExperiment object.")
+      miss <- base::setdiff(vars.to.regress, base::colnames(md))
+      if (length(miss) > 0L) stop("Covariate column(s) not found in metadata: ", paste(miss, collapse = ", "))
+      df_cov <- md[, vars.to.regress, drop = FALSE]
+      mf <- stats::model.frame(~ . - 1, data = df_cov, na.action = stats::na.pass)
+      mm <- stats::model.matrix(~ . - 1, data = mf)
+      if (nrow(mm) != N) stop("Internal error: covariate design matrix row mismatch after model.matrix().")
+      cov_mat <- matrix(as.numeric(mm), nrow = N, ncol = ncol(mm))
+    } else if (is.matrix(vars.to.regress) || is.data.frame(vars.to.regress)) {
+      if (nrow(vars.to.regress) != N) stop("vars.to.regress row count must equal number of cells N.")
+      mm <- if (is.data.frame(vars.to.regress)) {
+        mf <- stats::model.frame(~ . - 1, data = vars.to.regress, na.action = stats::na.pass)
+        stats::model.matrix(~ . - 1, data = mf)
+      } else {
+        vars.to.regress
+      }
+      if (nrow(mm) != N) stop("Internal error: covariate design matrix row mismatch.")
+      cov_mat <- matrix(as.numeric(mm), nrow = N, ncol = ncol(mm))
+    } else if (is.numeric(vars.to.regress) && length(vars.to.regress) == N) {
+      cov_mat <- matrix(as.numeric(vars.to.regress), nrow = N, ncol = 1L)
+    } else {
+      stop("vars.to.regress must be metadata column name(s), a numeric vector of length N, or an N x P matrix/data.frame.")
+    }
+  }
+
+  # 1. Multi-layer exact cell & gene stats
+  t0 <- proc.time()[3]
+  st <- fast_multilayer_stats_cpp(counts_list, scale_factor = 1e4, n_threads = th_lat)
+  t_stats <- proc.time()[3] - t0
+
+  # 2. HVG selection + 3. Zero-Dense Sparse + Low-Rank SVD
+  t0 <- proc.time()[3]
+  try(RhpcBLASctl::blas_set_num_threads(1L), silent = TRUE)
+  if (mode == "lognorm") {
+    not_const <- st$raw_var > 0 & st$raw_mean > 0
+    fit <- stats::loess(log10(st$raw_var[not_const]) ~ log10(st$raw_mean[not_const]), span = 0.3)
+    exp_var <- rep(0, G)
+    exp_var[not_const] <- 10^fit$fitted
+    exp_sd <- sqrt(exp_var)
+    var_std <- fast_multilayer_vst_varstd_cpp(counts_list, st$raw_mean, exp_sd, sqrt(N), th_lat)
+    ord <- base::order(var_std, decreasing = TRUE)
+    hvg_idx <- ord[seq_len(min(as.integer(n_hvg), sum(var_std > 0)))]
+    if (length(hvg_idx) < 2L) stop("Fewer than 2 variable genes with non-zero variance found.")
+    npcs <- min(npcs, length(hvg_idx))
+    hvg_genes <- genes[hvg_idx]
+    hvg_score <- var_std[hvg_idx]
+    t_hvg <- proc.time()[3] - t0
+
+    t0 <- proc.time()[3]
+    pca_res <- fast_zero_dense_pca_cpp(
+      counts_list, as.integer(hvg_idx), st$cell_umi,
+      mode = 0L,
+      param1 = st$log_mean[hvg_idx],
+      param2 = sqrt(st$log_var[hvg_idx]),
+      res_mean = numeric(length(hvg_idx)),
+      cov_mat = cov_mat,
+      scale_after_regress = isTRUE(scale_after_regress),
+      scale_factor = 1e4, clip_val = 10.0,
+      npcs = npcs, oversample = 20L, q_iter = as.integer(q_iter),
+      n_threads = th_cmp, seed = as.integer(seed)
+    )
+    t_pca <- proc.time()[3] - t0
+    reg_theta <- NULL
+  } else {
+    min_cells_sct <- max(5L, as.integer(ceiling(N * 0.0005)))
+    if (theta_mode == "gene_nb") {
+      ok <- is.finite(st$mom_theta) & st$raw_mean > 0 & st$gene_nnz >= min_cells_sct
+      if (sum(ok) < 20L) ok <- is.finite(st$mom_theta) & st$raw_mean > 0 & st$gene_nnz >= 1
+      x_fit <- log10(st$raw_mean[ok])
+      y_fit <- log10(st$mom_theta[ok])
+      loess_fam <- if (isTRUE(robust_loess)) "symmetric" else "gaussian"
+      fit <- tryCatch(
+        stats::loess(y_fit ~ x_fit, span = 0.3, family = loess_fam),
+        error = function(e) stats::loess(y_fit ~ x_fit, span = 0.5, family = "gaussian")
+      )
+      pred_y <- stats::predict(fit, newdata = log10(pmax(st$raw_mean, min(st$raw_mean[ok]))))
+      pred_y[!is.finite(pred_y)] <- stats::median(y_fit, na.rm = TRUE)
+      reg_theta <- pmin(1e3, pmax(1.0, 10^pred_y))
+    } else {
+      reg_theta <- rep(100.0, G)
+    }
+    clip_val <- min(sqrt(N / 30.0), 30.0)
+    sct_rv <- fast_multilayer_sct_resvar_cpp(
+      counts_list, st$cell_umi, st$raw_sum, reg_theta, clip_val, th_lat
+    )
+    score <- ifelse(st$gene_nnz >= min_cells_sct, sct_rv$res_var, 0.0)
+    if (sum(score > 0) < npcs) score <- sct_rv$res_var
+    ord <- base::order(score, decreasing = TRUE)
+    hvg_idx <- ord[seq_len(min(as.integer(n_hvg), sum(score > 0)))]
+    if (length(hvg_idx) < 2L) stop("Fewer than 2 informative genes with positive residual variance found.")
+    npcs <- min(npcs, length(hvg_idx))
+    hvg_genes <- genes[hvg_idx]
+    hvg_score <- score[hvg_idx]
+    t_hvg <- proc.time()[3] - t0
+
+    t0 <- proc.time()[3]
+    pca_res <- fast_zero_dense_pca_cpp(
+      counts_list, as.integer(hvg_idx), st$cell_umi,
+      mode = 1L,
+      param1 = st$raw_sum[hvg_idx],
+      param2 = reg_theta[hvg_idx],
+      res_mean = sct_rv$res_mean[hvg_idx],
+      cov_mat = cov_mat,
+      scale_after_regress = isTRUE(scale_after_regress),
+      scale_factor = 1e4, clip_val = clip_val,
+      npcs = npcs, oversample = 20L, q_iter = as.integer(q_iter),
+      n_threads = th_cmp, seed = as.integer(seed)
+    )
+    t_pca <- proc.time()[3] - t0
+  }
+
+  emb <- pca_res$embeddings
+  ldg <- pca_res$loadings
+  lev <- as.numeric(pca_res$leverage_score)
+  base::rownames(emb) <- cells
+  base::colnames(emb) <- paste0("PC_", seq_len(npcs))
+  base::rownames(ldg) <- hvg_genes
+  base::colnames(ldg) <- paste0("PC_", seq_len(npcs))
+  names(lev) <- cells
+
+  dr <- NULL
+  if (requireNamespace("SeuratObject", quietly = TRUE)) {
+    dr <- SeuratObject::CreateDimReducObject(
+      embeddings = emb, loadings = ldg, stdev = as.numeric(pca_res$sdev),
+      key = "PC_", assay = if (used_assay %in% c("matrix", "list", "BPCells")) "RNA" else used_assay
+    )
+  }
+
+  list(
+    dimreduc       = dr,
+    embeddings     = emb,
+    loadings       = ldg,
+    stdev          = as.numeric(pca_res$sdev),
+    leverage_score = lev,
+    red_name       = reduction_name,
+    assay          = used_assay,
+    hvg            = hvg_genes,
+    hvg_score      = hvg_score,
+    cell_umi       = st$cell_umi,
+    theta          = reg_theta,
+    cov_rank       = pca_res$cov_rank,
+    timings        = list(
+      stats_sec = t_stats,
+      hvg_sec   = t_hvg,
+      pca_sec   = t_pca,
+      total_sec = proc.time()[3] - t_all
+    )
+  )
+}

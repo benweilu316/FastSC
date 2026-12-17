@@ -1,0 +1,43 @@
+Package: FastSC
+Title: High-Performance Zero-Dense Single-Cell RNA-seq Engine in C++17 and OpenMP
+Version: 3.0.0
+Authors@R: person("Benwei", "Lu", role = c("aut", "cre"),
+                  email = "benweilu316@users.noreply.github.com")
+Description: Ultra-fast, mathematically exact C++17/OpenMP engine for atlas-scale
+    single-cell RNA-seq workflows (Seurat v4/v5 multi-layer Assay5,
+    SingleCellExperiment, and raw sparse matrices). Implements zero-dense
+    sparse-plus-low-rank randomized SVD with Frisch-Waugh-Lovell exact
+    covariate regression, analytical Negative Binomial Pearson residuals,
+    native OpenMP Schur-complement Harmony2 batch integration, shared HNSW-KNN
+    and Jaccard SNN clustering, single-pass multi-layer Wilcoxon differential
+    expression (including zero-threshold full-genome GSEA mode with
+    underflow-proof log10 p-values), exact UCell and AddModuleScore gene-set
+    scoring, pseudobulk aggregation, sparse Pearson/Spearman correlation scans,
+    and scIB LISI integration metrics without collapsing 32-bit sparse limits.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 8.0.0
+LinkingTo: Rcpp, RcppArmadillo
+Imports:
+    Matrix,
+    Rcpp (>= 1.0.10),
+    RcppHNSW,
+    RhpcBLASctl,
+    igraph,
+    uwot,
+    stats,
+    methods,
+    parallel
+Suggests:
+    Seurat,
+    SeuratObject (>= 5.0.0),
+    SingleCellExperiment,
+    SummarizedExperiment,
+    BPCells,
+    harmony,
+    RcppParallel,
+    testthat (>= 3.0.0)
+URL: https://github.com/benweilu316/FastSC
+BugReports: https://github.com/benweilu316/FastSC/issues
+Config/testthat/edition: 3

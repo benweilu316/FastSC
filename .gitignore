@@ -1,0 +1,11 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+src/*.o
+src/*.so
+src/*.dll
+*.tar.gz
+*.Rcheck/
+.DS_Store
+Thumbs.db
