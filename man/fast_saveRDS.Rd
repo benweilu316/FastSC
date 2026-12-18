@@ -2,30 +2,49 @@
 % Please edit documentation in R/io.R
 \name{fast_saveRDS}
 \alias{fast_saveRDS}
-\title{Multithreaded Zstandard RDS Save}
+\title{Ultra-Fast Multithreaded RDS Save (40-Core Zero-Copy Slab-Parallel FSCR v2)}
 \usage{
 fast_saveRDS(
   object,
   file,
   threads = fastsc_threads(track = "latency"),
-  level = 3L
+  level = 3L,
+  format = c("fastsc", "zstd", "rds"),
+  slab_min_bytes = 1048576
 )
 }
 \arguments{
-\item{object}{Any R object to save.}
+\item{object}{Any R / Seurat / SingleCellExperiment object to save.}
 
 \item{file}{Output file path.}
 
 \item{threads}{Integer number of compression threads.}
 
-\item{level}{Zstandard compression level (1-19; default \code{3L} offers optimal
-speed/ratio tradeoff).}
+\item{level}{Compression level (1-19 for Zstd; default \code{3L} gives best
+speed/ratio tradeoff, \code{1L} maximizes raw throughput).}
+
+\item{format}{Serialization container: \code{"fastsc"} (default, 40-core zero-copy
+parallel read + write), \code{"zstd"} (legacy single-stream zstd RDS), or \code{"rds"}.}
+
+\item{slab_min_bytes}{Minimum vector byte size eligible for zero-copy parallel
+slab extraction in \code{"fastsc"} mode (default \code{1048576}, i.e., 1 MiB).}
 }
 \value{
 Invisibly returns \code{file}.
 }
 \description{
-Serializes large R / Seurat objects via parallel \code{zstd} piping (typically
-9-20x faster than gzip \code{saveRDS()} with smaller file size). Falls back
-cleanly to uncompressed \code{saveRDS()} when \code{zstd} is not found on \code{PATH}.
+Serializes large R / Seurat objects at extreme speed with three formats:
+\itemize{
+\item \code{format = "fastsc"} (default): Native C++17 \strong{FSCR v2} engine. Extracts
+large non-object atomic vectors (\verb{>= 1 MiB}, such as \code{dgCMatrix} \verb{@i}/\verb{@x},
+\code{scale.data}, and PCA/Harmony embeddings) zero-copy into a slab table so
+R's single-threaded \code{R_Serialize()} runs on \verb{< 1\%} of the object skeleton,
+while all large vectors are compressed \strong{directly from R heap memory} in
+parallel across up to 40 cores with Zstandard (or portable zlib fallback).
+Preserves every R / Seurat v4/v5 / S4 / Assay5 object bit-exact
+(\code{identical(orig, loaded) == TRUE}).
+\item \code{format = "zstd"}: Single-stream \code{zstd -T} pipe wrapping standard RDS
+(readable via \code{fast_readRDS()} or \verb{zstd -dc file.rds | ...}).
+\item \code{format = "rds"}: Standard uncompressed base \code{saveRDS()}.
+}
 }

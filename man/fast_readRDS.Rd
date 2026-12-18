@@ -2,20 +2,28 @@
 % Please edit documentation in R/io.R
 \name{fast_readRDS}
 \alias{fast_readRDS}
-\title{Auto-Detecting Fast RDS Reader (Zstd & Legacy Gzip/Raw Compatible)}
+\title{Auto-Detecting Ultra-Fast RDS Reader (FSCR v2/v1, Legacy Gzip via igzip/pigz, Zstd & Raw)}
 \usage{
 fast_readRDS(file, threads = fastsc_threads(track = "latency"))
 }
 \arguments{
-\item{file}{Input \code{.rds} file path.}
+\item{file}{Input \code{.rds} (or \code{.fscr}) file path.}
 
-\item{threads}{Integer number of threads (reserved for future streaming use).}
+\item{threads}{Integer number of decompression threads for \code{"FSCR"} files.}
 }
 \value{
-The deserialized R object.
+The exact deserialized R object.
 }
 \description{
-Inspects the 4-byte file header to detect Zstandard magic bytes
-(\verb{28 b5 2f fd}) and streams through \code{zstd -dc} automatically; otherwise
-transparently reads standard gzip, bzip2, xz, or uncompressed \code{.rds} files.
+Inspects the 4-byte file header to select the fastest exact reader:
+\enumerate{
+\item \code{"FSCR"} (\verb{46 53 43 52}): Native C++17 \strong{FSCR v2} (40-core direct-to-R-heap
+parallel decompression + zero intermediate slab buffer + parallel page
+faulting) and full backwards compatibility with \strong{FSCR v1} files.
+\item Legacy Zstd (\verb{28 b5 2f fd}): Streaming \code{zstd -dc} decompression.
+\item Legacy Gzip (\verb{1f 8b}, \strong{all existing \code{.rds} files saved by base R!}):
+On Unix, automatically streams through \strong{\code{igzip -dc}} (Intel ISA-L SIMD)
+or \strong{\code{pigz -dc}} when installed (faster with zero file re-saving!).
+\item Uncompressed / bzip2 / xz: Transparent fallback to \code{base::readRDS()}.
+}
 }

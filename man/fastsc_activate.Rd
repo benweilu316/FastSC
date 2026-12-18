@@ -2,19 +2,22 @@
 % Please edit documentation in R/activate.R
 \name{fastsc_activate}
 \alias{fastsc_activate}
-\title{Activate Transparent Drop-In Acceleration for Seurat, Harmony & UCell}
+\title{Activate Full-Pipeline Transparent Drop-In Acceleration for Seurat, Harmony & UCell}
 \usage{
 fastsc_activate(
-  targets = c("FindMarkers", "FindAllMarkers", "RunHarmony", "AddModuleScore", "UCell",
-    "AggregateExpression"),
+  targets = c("Read10X", "RunPCA", "RunHarmony", "FindNeighbors", "FindClusters",
+    "RunUMAP", "FindMarkers", "FindAllMarkers", "AddModuleScore", "UCell",
+    "AggregateExpression", "readRDS", "saveRDS"),
   threads = NULL,
   verbose = TRUE
 )
 }
 \arguments{
 \item{targets}{Character vector of functions/families to accelerate. Defaults
-to all 6 verified 100\%-compatible drop-ins:
-\code{c("FindMarkers", "FindAllMarkers", "RunHarmony", "AddModuleScore", "UCell", "AggregateExpression")}.}
+to all 13 verified drop-in families:
+\verb{c("Read10X", "RunPCA", "RunHarmony", "FindNeighbors", "FindClusters",}
+\verb{"RunUMAP", "FindMarkers", "FindAllMarkers", "AddModuleScore", "UCell",}
+\verb{"AggregateExpression", "readRDS", "saveRDS")}.}
 
 \item{threads}{Optional OpenMP thread count (passed to \code{\link[=fastsc_set_threads]{fastsc_set_threads()}}).
 Defaults to \code{NULL} (adaptive load-aware scheduling with \code{OPENBLAS_NUM_THREADS = 1}).}
@@ -26,20 +29,35 @@ Invisibly returns a character vector of activated function names.
 }
 \description{
 Inserts a clean, reversible acceleration layer right after \code{.GlobalEnv} on
-R's search path so existing scripts calling standard \code{FindMarkers()},
-\code{FindAllMarkers()}, \code{RunHarmony()}, \code{AddModuleScore()},
-\code{AddModuleScore_UCell()}, \code{ScoreSignatures_UCell()}, and
-\code{AggregateExpression()} automatically execute on FastSC's exact C++17/OpenMP
-kernels with \strong{zero code changes}.
+R's search path so existing scripts calling standard base R and Seurat
+functions automatically execute on FastSC's exact C++17/OpenMP kernels with
+\strong{zero code changes}.
 }
 \details{
+Covers all \strong{13 verified drop-in families}:
+\itemize{
+\item \strong{I/O}: \code{readRDS()} (FSCR v2/v1 + \code{igzip}/\code{pigz} legacy gzip), \code{saveRDS()}
+(40-core zero-copy FSCR v2 by default; pass \code{compress = "gzip"} or set
+\code{options(fastsc.saveRDS_format = "gzip")} for universal collaborator export),
+\code{Read10X()} (C++17 \code{libdeflate}/zlib reader with \code{.zip} support).
+\item \strong{Dimensionality Reduction & Integration}: \code{RunPCA()} (zero-dense SVD +
+FWL regression), \code{RunHarmony()} (24-core native FastHarmony2).
+\item \strong{Graph, Clustering & UMAP}: \code{FindNeighbors()} (40-core HNSW + Jaccard SNN
+with zero-redundant KNN caching), \code{FindClusters()} (parallel C-igraph
+Louvain/Leiden), \code{RunUMAP()} (40-core HNSW + parallel \code{uwot} SGD).
+\item \strong{DE, Scoring & Pseudobulk}: \code{FindMarkers()}, \code{FindAllMarkers()},
+\code{AddModuleScore()}, \code{AddModuleScore_UCell()}, \code{ScoreSignatures_UCell()},
+and \code{AggregateExpression()}.
+}
+
 Order-independent: \code{fastsc_activate()} registers lightweight package attach
-hooks for \code{Seurat}, \code{harmony}, and \code{UCell}, so it stays active at the front
-of the search path whether called \strong{before} or \strong{after} \code{library(Seurat)}
+hooks for \code{SeuratObject}, \code{Seurat}, \code{harmony}, and \code{UCell}, so it stays active
+at \code{pos = 2} whether called \strong{before} or \strong{after} \code{library(Seurat)}
 (including inside \verb{~/.Rprofile} for automatic session-wide deployment).
 
 Any unsupported arguments (e.g., \code{test.use = "MAST"}, \code{latent.vars},
-non-default slots/layers, or \code{return.seurat = TRUE}) transparently fall back
-to the original package function without error. Call \code{\link[=fastsc_deactivate]{fastsc_deactivate()}} at
-any time to restore default behavior.
+\code{compress = "gzip"}, multi-modal CITE-seq \code{Read10X}, \code{approx = FALSE},
+\code{densmap = TRUE}, \code{return.model = TRUE}, or \code{algorithm = 3} SLM) transparently
+fall back to the original package function without error. Call
+\code{\link[=fastsc_deactivate]{fastsc_deactivate()}} at any time to restore default behavior.
 }

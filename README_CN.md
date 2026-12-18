@@ -1,26 +1,30 @@
 # FastSC
 
-**装完即用、与 Seurat 无缝衔接的百万级单细胞 RNA-seq 零稠密精确加速引擎（独立 R 包 · 内置 C++17 / OpenMP）。**
+**装完即用、全链路零改动无缝衔接 Seurat 的端到端单细胞 RNA-seq 精确加速引擎（独立 R 包 · 内置 C++17 / OpenMP · 覆盖原始 FASTQ 比对至百万细胞图谱与秒级 RDS 读写）。**
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 3.1.0](https://img.shields.io/badge/Version-3.1.0-2B6CB0.svg)](DESCRIPTION)
+[![Version: 3.2.0](https://img.shields.io/badge/Version-3.2.0-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
 [![Zero-Dense Exact](https://img.shields.io/badge/精确度-100%25%20精确%20%7C%20零质量妥协-2E6B5E.svg)](#实测基准与零误差验证)
+[![Full Drop-In](https://img.shields.io/badge/全链条透明加速-13%20族%20Seurat%20%2B%20RDS%20零改代码-4A5568.svg)](#二怎么用两种无缝衔接模式按需选用)
 
 ![FastSC 基准概览](assets/fastsc_benchmark_overview.png)
-*（基于 4.9 万与 118 万多脏器人类单细胞图谱实测：含 28.56 亿非零值、165 样本；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
+*（基于 4.9 万、21.7 万、44 样本 43.4 万与 118 万多脏器人类单细胞队列及 7.39 亿条真实 FASTQ reads 实测；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
 
 ---
 
-## 先说清楚：FastSC 是什么？装完怎么生效？
+## v3.2.0 重大升级：打通上游全部 5 大限速环节 + 13 族全链条零感加速
 
-1. **它是一个标准、独立的 R 包**：底层 13 个 **C++17 + OpenMP** 加速内核会在你执行 1 行 R 安装命令时**自动编译并装进你的 R 库**——不需要装 Python、不需要配 Docker、不需要 GPU、也不用手工编译任何 C++ 文件。
-2. **与 Seurat v4 / v5 100% 无缝兼容**：所有函数直接接收标准 `Seurat` 对象（包括多 layer `Assay5`，全程免 `JoinLayers()`），输出标准 `Seurat` 对象或与 Seurat 完全一致的表格/矩阵，下游 `DimPlot()`、`FeaturePlot()`、`DotPlot()`、`fgsea`、`DESeq2` 全部照常运行。
-3. **支持「零改代码无缝接管」与「百万级一键全流程」双模式**：老脚本只需顶部加 2 行（甚至写进 `~/.Rprofile` 一次部署永久自动生效），原来的 `FindMarkers`、`FindAllMarkers`、`RunHarmony`、`AddModuleScore`、`AddModuleScore_UCell`、`AggregateExpression` 就会自动切到 C++ 多核引擎；新脚本调 `fast_findcluster()` 更能跑出 118 万细胞 17.8 分钟全量精确端到端。
-4. **绝不为了快而降低质量**：全部内核均为**代数精确等价**算法，零降采样近似，误差全部控制在机器级（`0` ～ `1e-7`）。
+在 v3.0/v3.1 下游百万级分析引擎的基础上，**v3.2.0** 彻底打通了单细胞从原始下机数据到存盘读取的最后一公里，且每一项均严守**质量一票否决**：
+
+1. **13 族（14 函数）全链条零改动透明接管（`fastsc_activate()`）**：拦截层由 6 族扩充至覆盖整条标准流程——`Read10X`、`RunPCA`、`RunHarmony`、`FindNeighbors`（共享 KNN 缓存）、`FindClusters`、`RunUMAP`、`FindMarkers`、`FindAllMarkers`、`AddModuleScore`、`AddModuleScore_UCell`/`ScoreSignatures_UCell`、`AggregateExpression`、`readRDS`、`saveRDS`，遇到不支持参数或 `SCT`/非标准归一化自动无感回退原版。
+2. **FSCR v2 零拷贝并行 Slab RDS 引擎（`fast_saveRDS` / `fast_readRDS`）**：100% CRAN 公开 C API，利用 Shadow-Tree 把 Seurat 对象里占 99.4% 体积的大原子向量（`>= 1 MiB`）零拷贝拆出并发 `zstd` 压/解，读盘直接写入 R 堆内存。实测 2.7 GB / 21.7 万细胞 Seurat v5 对象：**存盘 `7.62 秒`（相对 gzip `723 秒` 提速 `94.9×`）、读盘 `4.75 秒`（相对 gzip `80.9 秒` 提速 `17.0×`），且 `identical() == TRUE` 比特级一致！** 给合作者外发或跨平台传文件只需加一句 `saveRDS(obj, f, compress = "gzip")` 立刻写出标准 gzip RDS。
+3. **多线程 10X / 嵌套 ZIP 读入 + 跨参考库 Ensembl ID 自动对齐（`fastsc_read_10x` / `fastsc_read_10x_batch`）**：底层 `libdeflate`/zlib 并行解析目录与嵌套 `.zip`，单遍顺手算完 QC（`nCount`/`nFeature`/`%MT`/`%RB`/`%HB`）并按 Ensembl ID 自动统一跨版本改名基因（`gene_align = "auto"`）。与 `Seurat::Read10X` 误差严格 **`0.0`**；44 样本（51.7 万原始胞 → 43.4 万质控胞、9.69 亿非零值）12 核仅 **`51.16 秒`**，合并 GRCh38-2020-A 与 GRCh38-2024-A 样本时无需任何外部对照表即自动救回 **`+12,907` 个改名基因**（含 `ENSG00000184584: STING1 <-> TMEM173`，UMI 精确 0 差）。
+4. **零拷贝 SIMD IVF-Flat 双胞体检测（`fastsc_doublet`）**：纯 C++ 零稠密 Scrublet（及可选 `hybrid` 模式），直接按样本列索引切片零拷贝计算。36,645 全细胞无截断对标 Python `scanpy.pp.scrublet`：**Pearson `r = 0.9724`、Spearman `rho = 0.9678`、AUROC = `0.9969`**，高 UMI 巨噬细胞大单细胞阴性对照零过杀；44 样本全队列 12 核仅 **`27.78 秒`（比 scanpy 快 `249×`）**！
+5. **对标 CellRanger 8 的 STARsolo 上游比对 + `/dev/shm` 防护托管（`fastsc_starsolo` / `fastsc_align.sh`）**：在真实 **7.39 亿条（3.70 亿双端）10X 5' v2 FASTQ** 上完成 5 路引擎头对头硬仗。默认 `10x_5p_r2` 16 核 **`45.4 分钟`**（对比 CellRanger 8.0.1 24 核 `286.9 分钟` 快 **`6.3×`**，内存降 73% 至 `30 GB`），**细胞 Jaccard `0.9966`、`log1p` Pseudobulk `r = 0.9972`（CPM `r = 0.9990`）、10 个核心标志基因最大偏差仅 `<2.5%`（`max |log2FC| = 0.035`）**；而 `piscem` / `kallisto` 因同源基因 `INS` 系统高估 `+31%~+34%` 且缺乏原生 `EmptyDrops_CR`，已带定量证据淘汰不作默认。
 
 ---
 
@@ -32,11 +36,11 @@
 remotes::install_github("benweilu316/FastSC")
 ```
 
-| 操作系统 | 安装前所需编译环境 | 可选 `zstd`（让 `saveRDS/readRDS` 快 10–45 倍） |
+| 操作系统 | 安装前所需编译环境 | 可选底层库（`configure` 自动探测） |
 | :--- | :--- | :--- |
-| **Linux 服务器 / 工作站** | 系统自带 `g++` 即可（无需额外操作） | `sudo apt install zstd` 或 `conda install zstd` |
-| **Windows** | 安装与当前 R 版本匹配的 [Rtools](https://cran.r-project.org/bin/windows/Rtools/) | 可选（未装自动回退 gzip） |
-| **macOS** | 终端运行 `xcode-select --install`（推荐 `brew install libomp` 开多线程） | `brew install zstd` |
+| **Linux 服务器 / 工作站** | 系统自带 `g++` 即可 | 安装 `libzstd` + `libdeflate`（`conda install zstd libdeflate`）即可解锁 17–95× FSCR v2 与 7× 10X 读盘；未装自动无感回退 zlib/gzip |
+| **Windows** | 安装与当前 R 版本匹配的 [Rtools](https://cran.r-project.org/bin/windows/Rtools/) | 开箱即用内置回退（注：从 Linux 传给 Windows 或未装 FastSC 合作者的 `.rds` 请用 `saveRDS(obj, f, compress = "gzip")`） |
+| **macOS** | 终端运行 `xcode-select --install`（推荐 `brew install libomp` 开多线程） | `brew install zstd libdeflate` |
 
 <details>
 <summary><strong>进阶推荐（Linux 多核工作站 / HPC 满血 AVX2 / AVX-512 编译）</strong></summary>
@@ -51,154 +55,177 @@ CXX17FLAGS = -O3 -march=native -funroll-loops -fPIC
 ### 第 2 步：1 行命令确认部署已生效
 ```r
 FastSC::fastsc_status()
-# 看到类似输出即部署成功：
-# [FastSC v3.1.0] Drop-in=OFF | Threads: latency=40T / compute=24T (BLAS=1) | zstd=YES | Functions: (explicit fastsc_* mode)
+# 看到 14 个原生函数全部亮起即部署成功：
+# [FastSC v3.2.0] Drop-in=ON | Threads: latency=40T / compute=24T (BLAS=1) | FSCR v2 (zstd)=YES | Functions (14): Read10X, RunPCA, RunHarmony, FindNeighbors, FindClusters, RunUMAP, FindMarkers, FindAllMarkers, AddModuleScore, AddModuleScore_UCell, ScoreSignatures_UCell, AggregateExpression, readRDS, saveRDS
 ```
 
 ---
 
 ## 二、怎么用？（两种无缝衔接模式，按需选用）
 
-### 模式 A：老 Seurat 脚本零改动无缝加速（`fastsc_activate()`）
+### 模式 A：老 Seurat 脚本全链条零改动无缝加速（`fastsc_activate()`）
 
-如果你手里已经有一大堆写好的 Seurat / Harmony / UCell 脚本，不想改写业务代码，只需在脚本开头加 **2 行**（**不挑顺序**，写在 `library(Seurat)` 之前或之后都会自动置顶生效）：
+写进 `~/.Rprofile` 一次部署后，以后无论是你还是合作者/脚本直接写原生态 Seurat 代码，**从 `Read10X` 到 `saveRDS` 全程零改写、零手动调用 `fast_*`**（若未配 `~/.Rprofile`，在脚本开头加 2 行即可，不挑加载顺序）：
 
 ```r
 library(FastSC)
-fastsc_activate()      # 一键接管 6 大限速函数 + 自动分配多核并锁死 BLAS=1！
+fastsc_activate()      # 一键接管 13 族（14 个）限速函数 + 自动分配多核并锁死 BLAS=1！
 
 library(Seurat)        # 你原来的 Seurat / Harmony / UCell 代码下面一行都不用改：
 
-# 1. 做 GSEA 全基因差异（logfc.threshold = 0, min.pct = 0）-> 快 20 倍，且附带永不下溢的 log10_p_val！
-deg <- FindMarkers(obj, ident.1 = "Tumor", ident.2 = "Normal",
-                   logfc.threshold = 0, min.pct = 0)
+# 1. 多线程 10X 读盘 -> 快 5–7 倍，0.0 误差
+counts <- Read10X("path/to/filtered_feature_bc_matrix")
+obj <- CreateSeuratObject(counts)
+obj <- NormalizeData(obj) |> FindVariableFeatures() |> ScaleData(vars.to.regress = "percent.mt")
 
-# 2. 全群 Marker 挖掘 -> 快 146–263 倍
+# 2. 零稠密 PCA + Harmony + 共享 KNN 建图/聚类/UMAP
+obj <- RunPCA(obj, npcs = 40)
+obj <- RunHarmony(obj, group.by.vars = "orig.ident", reduction.use = "pca")
+obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:30)   # 40 核 HNSW-KNN 并缓存图
+obj <- FindClusters(obj, resolution = 0.5)                    # 并行 C-igraph
+obj <- RunUMAP(obj, reduction = "harmony", dims = 1:30)       # 零冗余复用缓存 KNN！
+
+# 3. GSEA 全基因差异 & 全群 Marker -> 快 20–263 倍
+deg <- FindMarkers(obj, ident.1 = "Tumor", ident.2 = "Normal", logfc.threshold = 0, min.pct = 0)
 all_mk <- FindAllMarkers(obj, only.pos = TRUE, min.pct = 0.1, logfc.threshold = 0.25)
 
-# 3. Harmony 批次整合 -> 快 9–59 倍（原生 Schur 补 FastHarmony2）
-obj <- RunHarmony(obj, group.by.vars = "orig.ident", reduction.use = "pca")
-
-# 4. 通路打分 -> AddModuleScore 快 87 倍；UCell 快 937 倍（与原版 UCell 误差严格 0.000e+00！）
+# 4. 通路打分 -> AddModuleScore 快 87 倍；UCell 快 937 倍（0.000e+00 误差！）
 obj <- AddModuleScore(obj, features = list(c("CD3D", "CD3E", "CD8A")), name = "Tcell")
 obj <- AddModuleScore_UCell(obj, features = list(Exh = c("PDCD1", "LAG3", "TOX", "TCF7-")))
 
 # 5. Pseudobulk 聚合 -> 快 6 倍，免 JoinLayers()，整数计数零误差
 pb <- AggregateExpression(obj, assays = "RNA", group.by = "orig.ident", return.seurat = FALSE)
 
+# 6. FSCR v2 秒级存盘读盘 -> 存快 95 倍 / 读快 17 倍，identical() == TRUE！
+saveRDS(obj, "cohort_done.rds")                            # 本地极速 FSCR v2（readRDS 自动秒读）
+saveRDS(obj, "for_collaborator.rds", compress = "gzip")    # 外发给未装 FastSC 合作者的标准 gzip 逃生阀！
+
 # 随时可一键还原回原版行为：
 # fastsc_deactivate()
 ```
 
-**安全兜底机制（绝不破坏兼容性）**：
-* `fastsc_activate()` 采用完全可逆的搜索路径层（`"FastSC:dropin"`），并注册了包加载钩子，即使后面再执行 `library(Seurat)`、`library(harmony)` 或 `library(UCell)` 也不会被覆盖失效。
-* 只要你的代码传了 FastSC 不接管的特殊参数（如 `test.use = "MAST"`、`latent.vars`、`storeRanks = TRUE`、`return.seurat = TRUE`、`slot = "scale.data"`），它会自动**无缝回退给原版 Seurat / Harmony / UCell** 执行，零报错。
-
-| 自动接管的原版函数 | 加速范围与返回兼容度 | 自动安全回退到原版的情况 |
-| :--- | :--- | :--- |
-| `FindMarkers()` | 精确 Wilcoxon（完美支持 `logfc=0, min.pct=0` 全基因 GSEA），多 layer 免 `JoinLayers()`，多送永不下溢的 `log10_p_val` 列 | `test.use != "wilcox"`、`latent.vars`、`subset.ident`、`reduction`、非 `"data"` 层 |
-| `FindAllMarkers()` | 精确 1-vs-Rest Wilcoxon，严格返回 Seurat 标准 7 列 `data.frame` | `test.use != "wilcox"`、`latent.vars`、`node`、非 `"data"` 层 |
-| `RunHarmony()` | 同时兼容 Seurat 对象与矩阵输入；同时兼容旧版（`reduction`/`max.iter.harmony`）与新版（`reduction.use`/`max_iter`）参数 | 非标准对象签名 |
-| `AddModuleScore()` | 严格按 Seurat 规则写入 `<name>1, <name>2, ...` 元数据列 | 自定义 `pool`、`k = TRUE`、`search = TRUE`、非 `"data"` 层 |
-| `AddModuleScore_UCell()` / `ScoreSignatures_UCell()` | 与正牌 `UCell 2.6.2` 比特级一致（`0.000e+00` 误差），原生支持 `+`/`-` 基因、缺失基因，兼容 `ncores`/`BPPARAM` 参数 | `storeRanks = TRUE`、非 `"data"`/`"counts"` 层 |
-| `AggregateExpression()` | 整数计数零误差（`return.seurat = FALSE`），同时支持 Seurat v4 `slot` 与 v5 `layer` | `return.seurat = TRUE`、多 assay、`add.ident`、非 `"counts"` 层 |
+| 序号 | 自动接管的原版函数 | 加速范围与返回兼容度 | 自动安全回退到原版的情况 |
+| :---: | :--- | :--- | :--- |
+| 1 | `Read10X()` | 单目录 `libdeflate`/zlib 并行读盘，`0.0` 误差，支持 `unique.features`/`strip.suffix` | 多目录向量、非默认列索引、非标准特征结构 |
+| 2 | `RunPCA()` | 零稠密 SVD（自动感知前序 `ScaleData(vars.to.regress)` 并走精确 FWL 回归） | `SCT`/`integrated`、自定义 `weight.by.var` 等 |
+| 3 | `RunHarmony()` | 原生 Schur 补 FastHarmony2（同时兼容 Seurat 与矩阵、v0.1/v1 与 v2 参数） | 非标准对象签名 |
+| 4 | `FindNeighbors()` | 40 核 HNSW-KNN + 精确 Jaccard SNN，并缓存 KNN 给后续 `RunUMAP` 零冗余复用 | `compute.SNN = FALSE`、`return.neighbor = TRUE`、非默认度量 |
+| 5 | `FindClusters()` | 并行 C-igraph Louvain/Leiden，严格对齐 `seurat_clusters`/`Idents`/孤点合并 | 非支持 `algorithm`/`method` 或自定义 `modularity.fxn` |
+| 6 | `RunUMAP()` | 自动复用 `FindNeighbors` 缓存 KNN + 多线程 `uwot` SGD（支持 cosine/euclidean） | 非 `uwot`、传 `features`、`return.model = TRUE`、`n.components != 2` |
+| 7 | `FindMarkers()` | 精确 Wilcoxon（支持 `logfc=0, min.pct=0` 全基因 GSEA），多送永不下溢 `log10_p_val` | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars` |
+| 8 | `FindAllMarkers()` | 精确 1-vs-Rest Wilcoxon，严格返回 Seurat 标准 7 列 `data.frame` | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars`、`node` |
+| 9 | `AddModuleScore()` | 严格按 Seurat 规则写入 `<name>1, <name>2, ...` 元数据列 | `SCT`/自定义 `scale.factor`、自定义 `pool`、`k = TRUE`、`search = TRUE` |
+| 10 | `AddModuleScore_UCell()` / `ScoreSignatures_UCell()` | 与正牌 `UCell 2.6.2` 比特级一致（`0.000e+00` 误差），原生支持 `+`/`-` 基因与缺失基因 | `storeRanks = TRUE`、非 `"data"`/`"counts"` 层 |
+| 11 | `AggregateExpression()` | 整数计数零误差（`return.seurat = FALSE`），同时支持 Seurat v4 `slot` 与 v5 `layer` | `return.seurat = TRUE`、多 assay、`add.ident`、非 `"counts"` 层 |
+| 12 | `readRDS()` | 自动识别 FSCR v2/v1（40 核并行）、`zstd`、老 `gzip`（`igzip`/`pigz`）与未压缩 RDS | 非文件路径连接对象或指定 `refhook` |
+| 13 | `saveRDS()` | 默认走 FSCR v2（`identical()==TRUE`）；支持 `options(fastsc.saveRDS_format = "gzip")` | 显式传 `compress = "gzip"|"bzip2"|"xz"|FALSE`、`ascii = TRUE` 或连接对象（逃生阀） |
 
 <details>
 <summary><strong>进阶：想「整台服务器部署一次，以后所有人开 R 自动生效、连那 2 行都不用写」？</strong></summary>
 
-把下面这 1 行写进 `~/.Rprofile`（或系统级 `Rprofile.site`），以后每个 R / RStudio / `Rscript` 会话启动时都会自动静默激活 FastSC：
+把下面这段写进 `~/.Rprofile`（或系统级 `Rprofile.site`），以后每个 R / RStudio / `Rscript` 会话都会自动零感激活全部 13 族加速（环境变量设 `FASTSC_DISABLE=1` 即可临时关闭）：
 ```r
-if (interactive() || nzchar(Sys.getenv("FASTSC_AUTO", "1"))) {
-  if (requireNamespace("FastSC", quietly = TRUE)) FastSC::fastsc_activate(verbose = FALSE)
-}
+local({
+  if (!identical(Sys.getenv("FASTSC_DISABLE", unset = "0"), "1") &&
+      requireNamespace("FastSC", quietly = TRUE)) {
+    tryCatch(
+      suppressPackageStartupMessages(FastSC::fastsc_activate(verbose = interactive())),
+      error = function(e) NULL
+    )
+  }
+})
 ```
 </details>
 
 ---
 
-### 模式 B：百万级零稠密全流程 & 扩展工具（`fast_findcluster()` / `fastsc_*()`）
-
-对于最耗内存和时间的 **预处理（SCT / LogNorm）+ 协变量回归（`vars.to.regress`）+ PCA + Harmony + KNN/SNN + Leiden 聚类 + UMAP**，因为必须打破 Seurat 内部构造巨型稠密 `scale.data` 的瓶颈并复用同一张 HNSW-KNN 图，直接把你的 `Seurat` 对象交给 `fast_findcluster()` 即可——返回依然是标准 `Seurat` 对象（已写好 `pca`、`harmony`、`umap` 与各分辨率分群列，直接 `DimPlot` 画图）：
+### 模式 B：上游高能工具箱 & 百万级零稠密全流程
 
 ```r
 library(Seurat)
 library(FastSC)
-fastsc_activate() # 同时开启 drop-in 加速 + 自适应异构分轨线程（BLAS=1）
+fastsc_activate()
 
-# 1. 一键全流程（零稠密 SCT + 零稠密协变量回归 + 全量 FastHarmony2 + Leiden + UMAP）
-#    百万级多 layer Seurat v5 直接传进来，无需 JoinLayers()！
+# 0. 上游对标 CellRanger 8 的 STARsolo 极速比对（Linux，默认 10x_5p_r2 快 6.3x，Jaccard 0.9966！）
+fastsc_starsolo(
+  sample_id  = "SAMPLE_01",
+  r1         = "SAMPLE_01_R1.fastq.gz",
+  r2         = "SAMPLE_01_R2.fastq.gz",
+  genome_dir = "/path/to/star_index_GRCh38",
+  whitelist  = "/path/to/737K-august-2016.txt",
+  out_dir    = "aligned/SAMPLE_01",
+  chemistry  = "10x_5p_r2"       # 默认 10x_5p_r2 | 也支持 10x_5p_pe, 10x_3p_v3/v2/v4
+)
+
+# 1. 多样本批量读盘（混读目录+嵌套 ZIP）+ 零外部表 Ensembl ID 自动对齐 + 单遍质控
+batch <- fastsc_read_10x_batch(
+  paths       = sample_paths,
+  sample_ids  = sample_names,
+  gene_align  = "auto",          # 跨 GRCh38-2020-A/2024-A 自动拯救 STING1 <-> TMEM173 等改名基因！
+  join        = "intersect",     # "union" 或 "intersect"
+  min_genes   = 200L,
+  max_pct_mt  = 20.0
+)
+
+# 2. 按样本零拷贝 SIMD 双胞体检测（比 scanpy 快 249 倍，36.6k 全细胞 r = 0.972 / AUROC = 0.997！）
+dbl <- fastsc_doublet(
+  batch$counts,
+  batch_var = batch$meta$sample_id,
+  method    = "scrublet"         # 默认精确零稠密 Scrublet（可选 "hybrid" 敏感模式）
+)
+
+# 3. 百万级一键全流程（零稠密 SCT + FWL 协变量回归 + FastHarmony2 + Leiden + UMAP）
 obj <- fast_findcluster(
   obj,
-  mode = "sct",                      # "sct"（解析 NB-Pearson）或 "lognorm"
-  vars.to.regress = c("percent.mt"), # 零稠密精确 FWL 协变量回归，0 GB 稠密内存！
+  mode = "sct",
+  vars.to.regress = c("percent.mt"),
   pc.num = 1:40,
   harmony = TRUE,
-  batch_var = "orig.ident",          # 原生 OpenMP Schur 补 FastHarmony2
+  batch_var = "orig.ident",
   resolution = c(0.2, 0.5, 1.0),
   cluster_alg = "leiden"
 )
 
-# 跑完直接用标准 Seurat 函数画图与分析：
-DimPlot(obj, reduction = "umap", group.by = "RNA_snn_res.0.5")
-
-# 2. GSEA 全基因差异排序（利用永不下溢的 log10_p_val，绝无 Inf 打平！）
-deg <- fastsc_find_markers(
-  obj, ident.1 = "Tumor", ident.2 = "Normal", group.by = "condition",
-  logfc.threshold = 0, min.pct = 0, fc_mode = "seurat_v5"
-)
-gsea_ranks <- setNames(sign(deg$avg_log2FC) * (-deg$log10_p_val), deg$gene)
-
-# 3. 全基因组零稠密精确 Spearman / Pearson 相关性扫描（不爆内存）
+# 4. 防下溢 GSEA FindMarkers、零稠密 Spearman 与 scIB LISI
+deg    <- fastsc_find_markers(obj, ident.1 = "Tumor", ident.2 = "Normal", logfc.threshold = 0, min.pct = 0)
 cor_df <- fastsc_gene_cor(obj, target = "EPCAM", method = "spearman")
+lisi   <- fastsc_lisi(SeuratObject::Embeddings(obj, "harmony"), obj@meta.data, c("orig.ident", "cell_type"))
 
-# 4. 顶刊 scIB 整合质量定量裁判（iLISI 批次混合度 / cLISI 细胞类型纯度）
-lisi <- fastsc_lisi(
-  SeuratObject::Embeddings(obj, "harmony"),
-  obj@meta.data,
-  c("orig.ident", "cell_type")
-)
-
-# 5. 多线程 zstd 极速读写 RDS（快 10–45 倍，且自动兼容老 gzip RDS！）
+# 5. FSCR v2 秒级存盘读盘（2.7 GB 存 7.62s / 读 4.75s，比特级 identical()==TRUE！）
 fast_saveRDS(obj, "atlas_done.rds")
 obj <- fast_readRDS("atlas_done.rds")
 ```
 
 ---
 
-## 为什么需要 FastSC？
-
-当你把单细胞分析从几万细胞推向 **数十万～百万级大队列** 时，标准 R / Seurat 流程会连续撞上五堵硬墙：
-
-1. **Seurat v5 32 位稀疏索引溢出崩溃**：R 的 `dgCMatrix` 最多容纳 `2^31 - 1 ≈ 21.47 亿` 个非零值；超过百万细胞一调 `JoinLayers()` 就直接溢出报错，或者反复触发几十 GB 的隐性内存拷贝。
-2. **稠密化内存爆炸**：`SCTransform` 残差、`ScaleData(vars.to.regress = ...)` 回归线粒体/细胞周期、以及全基因组 Spearman 相关性都会把稀疏矩阵转成巨型稠密矩阵（百万细胞直接 OOM）。
-3. **Harmony 整合耗时与 OpenBLAS+OpenMP 线程死锁**：原版 `harmony` 在每个簇里做 $O(B^3)$ 稠密矩阵求逆，118 万细胞跑满 24 核仍需 **20.9 分钟**；且多核 OpenBLAS 与 OpenMP 混用极易触发线程竞争死锁。
-4. **做 GSEA 时 `FindMarkers(logfc.threshold = 0, min.pct = 0)` 极慢且 `p = 0` 下溢**：关掉预过滤测全部 ~36,601 基因会大幅拖慢 `FindMarkers`，而且大队列上万个显著基因的 `p_val` 会因双精度下溢直接变成 `0`，导致 `-log10(p)` 爆 `Inf`、排序打平。
-5. **高频下游限速步骤**：基因集打分（`UCell` / `AddModuleScore`）、跨样本伪批量聚合（`AggregateExpression` / Pseudobulk）和靶基因全基因组相关性扫描在百万级队列上极慢或直接爆内存。
-
----
-
-## 五大核心原创算法突破
-
-1. **零稠密稀疏+低秩随机 SVD（`fastsc_norm_hvg_pca`）**
-   不构造任何稠密 `H × N` 矩阵，把 LogNormalize+Scale 或解析负二项（NB）Pearson 残差（Lause-Berens-Kobak 2021）精确分解为 $A = U_{\text{base}} V_{\text{cell}}^\top + \Delta_{\text{sparse}}$（$R \le 12$），配合纯 C++ 双精度 **CholeskyQR2** 正交化（零 OpenBLAS 调用），同时**免费附送精确统计杠杆得分（Exact Leverage Score `||V_j||_2^2`）**。
-2. **零稠密精确协变量正交投影（`vars.to.regress`，Frisch-Waugh-Lovell 定理）**
-   无需生成 18–30 GB 稠密矩阵，将 `percent.mt`、`S.Score`、`G2M.Score` 等协变量正交化为 $Q_C$（内置 `na.pass` 安全对齐，即使协变量含 `NA` 绝不丢行错位），通过单遍稀疏乘算得 $W_C = A Q_C$ 并直接并入低秩基底 $A_\perp = [U_{\text{base}}, -W_C][V_{\text{cell}}, Q_C]^\top + \Delta_{\text{sparse}}$，同时在 $O(\text{nnz})$ 内完成残差单位方差重缩放。与显式稠密 `lm()$residuals + SVD` 真解典范相关 **`0.999939`**，在 118 万细胞上仅需 **45.6 秒（0 字节稠密内存）**！
-3. **原生 OpenMP Schur 补闭式 $O(B)$ FastHarmony2（`fastsc_harmony`）**
-   针对单批次变量，用无抵消闭式 **Schur 补解析解**彻底消灭原版每簇 $O(B^3)$ 矩阵求逆（多批次协变量则自动切纯 C++ Cholesky，全程零 OpenBLAS 调用），融合 Harmony2 动态每簇每批次岭正则化（$\lambda_{kb}=\alpha E_{kb}$）与自动批次剪枝（保护稀有细胞群）。**118 万细胞 × 165 样本全量精确整合仅需 `21.4 秒`**（对比 `harmony 2.0.4` 的 `1,253.7 秒` 提速 **`58.6×`**，比降采样近似版还快且零近似！）。
-4. **全基因 `FindMarkers(logfc=0, min.pct=0)` 零拷贝引擎 + 永不下溢 `log10_p_val`**
-   无需 `subset()`、无需 `JoinLayers()`，直接跳过非目标细胞与显式存储零值；利用 `log1p(CP10K)` 与 `CP10K` 严格单调性省去全部超越函数开销；同时支持 Seurat v5 与 v4 两种 `avg_log2FC` 口径（`max_lfc_err = 1.06e-7`、`wilcox_max_p_err = 6.9e-7`），并用渐近 Mills-ratio 精确计算任意大 $|z|$ 的 `log10_p_val`（在 118 万细胞上救活 **10,453 个** `p = 0` 下溢基因！）。
-5. **全流程下游零拷贝全家桶 + 异构分轨调度**
-   - **`fastsc_score_genes()`**：精确 `UCell`（单细胞内原始计数单调秩等价，连含缺失基因与正负标记的签名都与正牌 `UCell 2.6.2` 误差 **`0.000e+00`**，**`936.8×`** 提速，118 万 × 30 通路仅 **`3.22 秒`**！）+ 线性权重折叠 `AddModuleScore`（**`86.9×`**）。
-   - **`fastsc_pseudobulk()`**：多 layer 零拷贝伪批量整数计数聚合（计数误差严格为 **`0`**，118 万 → 165 样本仅 **`13.8 秒`**）。
-   - **`fastsc_gene_cor()`**：零稠密全基因组精确 Pearson（`max_err = 2.22e-16`）& 精确 tie 校正 Spearman 相关扫描（`max_err = 1.15e-7`）。
-   - **`fastsc_lisi()`**：多线程精确 scIB `iLISI / cLISI` 整合质量定量裁判。
-   - **异构分轨调度**：全局锁死 `OPENBLAS_NUM_THREADS=1` 根治死锁；AVX-512 浮点密集型内核（`compute` 轨：PCA 与 FastHarmony2）自动锁物理核（24T）防超线程抢端口；KNN/SNN/UMAP/Wilcoxon/UCell/Pseudobulk/Spearman/zstd（`latency` 轨）满血吃满逻辑核（48 核机默认 40T）。
-
----
-
 ## 实测基准与零误差验证
 
-### 1. 49,244 细胞 × 36,601 基因（165 样本）同台逐项精度与速度对标
+### 1. 上游与 I/O 实测成绩单（v3.2.0 新增模块 · 经独立零先验盲审复算通过）
+
+| 上游 / I/O 场景（真实人类单细胞队列） | 原版标准工具 | 原版耗时 | **FastSC v3.2.0** | **提速倍数** | **零妥协质量验真** |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **FSCR v2 存盘（2.7 GB, 21.7 万细胞 Seurat v5）** | `base::saveRDS` (gzip) | `723.02 s` (`2.87 GB`) | **`7.62 s`** (L1) / **`11.65 s`** (L3, `2.37 GB`) @16T | **`94.9×`** / **`62.1×`** | **`identical() == TRUE`**，99.44% 数据零拷贝直压 |
+| **FSCR v2 读盘（2.7 GB, 21.7 万细胞 Seurat v5）** | `base::readRDS` (gzip) | `80.86 s` | **`4.75 s`** (L1) / **`5.12 s`** (L3) @16T | **`17.0×`** / **`15.8×`** | **`identical() == TRUE`**，无缝兼容老 gzip/zstd/v1 |
+| **44 样本 10X/ZIP 读入 + ENSG 对齐 + QC** | `Seurat::Read10X`（逐样本） | `58.43 s`（4.7 万胞单样） | **`8.14 s`**（单样）/ **`51.16 s`**（44 样 43.4 万胞, 12T） | **`7.2×`** | **`最大误差 = 0.0`**，跨库自动救回 **`+12,907`** 基因（`STING1<->TMEM173` 0 差） |
+| **44 样本零拷贝双胞体检测（43.4 万细胞）** | Python `scanpy.pp.scrublet` | `6,919.1 s`（44 样累计） | **`27.78 s`**（12T 44 样；4.7 万胞单样 `2.94 s`） | **`249.0×`**（单样 `445×`） | 36,645 全细胞对标：**`r = 0.9724`, `AUROC = 0.9969`**，高 UMI 巨噬零过杀 |
+| **7.39 亿 reads 10X 5' FASTQ 比对（`STARsolo R2`）** | `CellRanger 8.0.1` (24T) | `286.9 分钟` (`112.3 GB`) | **`45.4 分钟`**（16T，内存 **`30.0 GB`**） | **`6.3×`** *(等效 24T ~9.5×)* | **Cell Jaccard `0.9966`**，`log1p` PB **`r = 0.9972`**，10 核心基因最大偏差 `<2.5%` |
+
+<details>
+<summary><strong>7.39 亿 reads 10X 5' v2 五路比对引擎头对头实测与淘汰依据</strong></summary>
+
+全部 4 路引擎在完全相同的 3.70 亿双端（7.39 亿条，44 GB gzip）真实人胰腺癌 10X 5' v2 FASTQ、完全相同的 `GRCh38-2024-A`（38,606 基因）和白名单下于 16T 同台对标 `CellRanger 8.0.1`（`8,217` 细胞）：
+
+| 比对引擎 | 墙钟耗时 (16T) | 峰值内存 | Cell Jaccard | `log1p` PB r (线性 r) | 10 核心基因最大 `\|log2FC\|` | `INS` 偏差 | 裁决 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **STARsolo `10x_5p_r2`（默认）** | **`45.4 分钟`** (`6.3×`) | `30.0 GB` | **`0.9966`** | **`0.9972`** (`0.9878`) | **`0.035`** (`AXL`) | **`-0.02%`** | **绝对胜出（定稿默认）** |
+| STARsolo `10x_5p_pe` | `80.2 分钟` (`3.6×`) | `30.0 GB` | `0.9936` | `0.9950` (`0.9874`) | `0.230` (`PRSS1`) | `-0.05%` | 保留为可选双端模式 |
+| `piscem 0.14.2 + alevin-fry` | `18.0 分钟` (`15.9×`) | `3.6 GB` | `0.5484`* | `0.9823` (`0.7333`) | `0.420` (`INS`) | **`+33.8%`** | **带数据淘汰（定量偏高）** |
+| `kallisto 0.52 + bustools` | `28.9 分钟` (`9.9×`) | `32.0 GB` | `0.5294`* | `0.9785` (`0.9572`) | `0.388` (`INS`) | **`+30.8%`** | **带数据淘汰（定量偏高）** |
+
+*\*两伪比对器缺乏原生 `EmptyDrops_CR`，表内相关性与标志基因误差均在全部 `8,217/8,217` 共享细胞上剥离细胞过滤后独立评估。*
+</details>
+
+### 2. 49,244 细胞 × 36,601 基因（165 样本）核心下游逐项对标
 
 | 分析步骤 | 原版标准 R 工具 | 原版耗时 | **FastSC** | **提速倍数** | **零妥协精度实测** |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -213,7 +240,7 @@ obj <- fast_readRDS("atlas_done.rds")
 | **Pseudobulk 聚合（165 样本）** | `Seurat::AggregateExpression` | `4.45 s` | **`0.74 s`** | **`6.0×`** | **`计数最大误差 = 0`** |
 | **全基因组相关性（36k × 3 靶标）** | 稠密 `stats::cor`（百万必 OOM） | — | **`2.21 s`** (P) / **`2.36 s`** (S) | 零稠密 | Pearson `err = 2.22e-16`；Spearman `err = 1.15e-7` |
 
-### 2. 1,181,518 细胞（118 万全量、28.56 亿非零值、165 样本）端到端里程碑
+### 3. 1,181,518 细胞（118 万全量、28.56 亿非零值、165 样本）端到端里程碑
 
 | 百万级全量流程步骤（零 `JoinLayers()`） | 历史原版 Seurat | FastSC v2.0 (24T) | **FastSC v3 (40T 分轨)** | **相对历史提速** |
 | :--- | :---: | :---: | :---: | :---: |
@@ -231,14 +258,12 @@ obj <- fast_readRDS("atlas_done.rds")
 | *118 万下游：FindMarkers (`logfc=0`, 36k 基因)* | 溢出 / 数小时 | — | **`82.60 秒`** | 救活 **10,453 个** `p=0` 基因 |
 | *118 万下游：全基因组零稠密 Spearman* | OOM | — | **`102.86 秒`** | 0 稠密内存 |
 
-*（单进程峰值内存 `86.2 GB`；Step 2 `FastHarmony2` 走 `compute` 物理核轨 `24T = 21.39s`，实测优于 `40T = 23.29s`，其余内存延迟受限步骤全部吃满 `40T`。）*
-
 ---
 
 ## 原创归属与致谢
 
-FastSC 的全部 C++17 / OpenMP 计算内核（`src/` 全部源码）、零稠密 FWL 协变量正交投影算法、Schur 补闭式 FastHarmony2 求解器、零改动透明加速层（`R/activate.R`）以及多后端零拷贝适配层均为**从零原创研发**。
+FastSC 的全部 C++17 / OpenMP 计算内核（`src/` 全部源码）、FSCR v2 零拷贝并行 Slab 序列化引擎、零稠密 FWL 协变量正交投影、Schur 补闭式 FastHarmony2 求解器、13 族全链条透明加速层（`R/activate.R`）与 `/dev/shm` 防护 STARsolo 脚本均为**从零原创研发**。
 
-理论基础致谢 Lause-Berens-Kobak (2021)、Hafemeister & Satija (2019)、Halko-Martinsson-Tropp (2011)、Yamamoto et al. (2015)、Korsunsky et al. (2019)、Andreatta & Carmona (2021)、Luecken et al. (2022)，并规范依赖 `Rcpp`、`RcppArmadillo`、`Matrix`、`RcppHNSW`、`igraph`、`uwot`、`RhpcBLASctl` 等优秀开源 R 生态包。
+理论基础致谢 Dobin et al. (2013)、Kaminow et al. (2021)、Wolock-Lopez-Klein (2019)、Lause-Berens-Kobak (2021)、Halko-Martinsson-Tropp (2011)、Yamamoto et al. (2015)、Korsunsky et al. (2019)、Andreatta & Carmona (2021)、Luecken et al. (2022)，并规范依赖 `Rcpp`、`RcppArmadillo`、`Matrix`、`RcppHNSW`、`igraph`、`uwot`、`RhpcBLASctl`、`zstd` 与 `libdeflate`。
 
 基于 [MIT License](LICENSE) 开源。

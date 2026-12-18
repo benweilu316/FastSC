@@ -9,3 +9,4 @@ src/*.dll
 *.Rcheck/
 .DS_Store
 Thumbs.db
+*_BRIEF_*.md

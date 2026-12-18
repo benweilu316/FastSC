@@ -13,6 +13,6 @@ A list with \code{version}, \code{active}, \code{search_pos},
 }
 \description{
 Reports installed version, active heterogeneous split-track thread budgets,
-\code{zstd} availability, search-path position, and which Seurat/Harmony/UCell
+\code{zstd} availability, search-path position, and which Seurat/Harmony/UCell/IO
 functions are currently accelerated by \code{\link[=fastsc_activate]{fastsc_activate()}}.
 }

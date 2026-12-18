@@ -1,0 +1,56 @@
+#!/bin/sh
+# Portable POSIX configure script for FastSC (CRAN-compliant, zero GNU-make extensions)
+# Auto-detects optional SIMD libdeflate (3-4x gzip/zip) and libzstd (40-core block RDS);
+# cleanly falls back to portable standard zlib (-lz) everywhere else.
+
+: ${R_HOME=$(R RHOME)}
+CXX17=$("${R_HOME}/bin/R" CMD config CXX17 2>/dev/null || echo g++)
+CPPFLAGS=$("${R_HOME}/bin/R" CMD config CPPFLAGS 2>/dev/null || true)
+LDFLAGS=$("${R_HOME}/bin/R" CMD config LDFLAGS 2>/dev/null || true)
+
+OPT_CXXFLAGS=""
+OPT_LIBS=""
+
+TMP_CPP=$(mktemp "${TMPDIR:-/tmp}/fastsc_conf_XXXXXX.cpp" 2>/dev/null || echo "/tmp/fastsc_conf_$$.cpp")
+TMP_BIN="${TMP_CPP}.out"
+
+# 1. Detect optional SIMD libdeflate
+cat > "${TMP_CPP}" <<'EOF'
+#include <libdeflate.h>
+int main() {
+  struct libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+  if (d) libdeflate_free_decompressor(d);
+  return 0;
+}
+EOF
+if ${CXX17} -std=c++17 ${CPPFLAGS} "${TMP_CPP}" ${LDFLAGS} -ldeflate -o "${TMP_BIN}" >/dev/null 2>&1; then
+  OPT_CXXFLAGS="${OPT_CXXFLAGS} -DHAVE_LIBDEFLATE"
+  OPT_LIBS="${OPT_LIBS} -ldeflate"
+  echo "FastSC configure: SIMD libdeflate detected (enabled fast gzip/zip path)"
+else
+  echo "FastSC configure: libdeflate not found -> using portable zlib (-lz)"
+fi
+
+# 2. Detect optional libzstd for 40-core block-parallel FSCR RDS engine
+cat > "${TMP_CPP}" <<'EOF'
+#include <zstd.h>
+int main() {
+  ZSTD_CCtx* c = ZSTD_createCCtx();
+  if (c) ZSTD_freeCCtx(c);
+  return 0;
+}
+EOF
+if ${CXX17} -std=c++17 ${CPPFLAGS} "${TMP_CPP}" ${LDFLAGS} -lzstd -o "${TMP_BIN}" >/dev/null 2>&1; then
+  OPT_CXXFLAGS="${OPT_CXXFLAGS} -DHAVE_LIBZSTD"
+  OPT_LIBS="${OPT_LIBS} -lzstd"
+  echo "FastSC configure: libzstd detected (enabled 40-core block-parallel FSCR RDS engine)"
+else
+  echo "FastSC configure: libzstd not found -> FSCR RDS using portable block-zlib"
+fi
+
+rm -f "${TMP_CPP}" "${TMP_BIN}"
+
+sed -e "s|@OPT_CXXFLAGS@|${OPT_CXXFLAGS}|g" \
+    -e "s|@OPT_LIBS@|${OPT_LIBS}|g" \
+    src/Makevars.in > src/Makevars
+exit 0

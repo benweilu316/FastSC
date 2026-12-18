@@ -1,19 +1,23 @@
 Package: FastSC
 Title: High-Performance Zero-Dense Single-Cell RNA-seq Engine in C++17 and OpenMP
-Version: 3.1.0
+Version: 3.2.0
+SystemRequirements: zlib (optional: libdeflate, libzstd)
 Authors@R: person("Benwei", "Lu", role = c("aut", "cre"),
                   email = "benweilu316@users.noreply.github.com")
-Description: Ultra-fast, mathematically exact C++17/OpenMP engine for atlas-scale
+Description: Ultra-fast, mathematically exact C++17/OpenMP engine for full-stack
     single-cell RNA-seq workflows (Seurat v4/v5 multi-layer Assay5,
-    SingleCellExperiment, and raw sparse matrices). Implements zero-dense
-    sparse-plus-low-rank randomized SVD with Frisch-Waugh-Lovell exact
-    covariate regression, analytical Negative Binomial Pearson residuals,
-    native OpenMP Schur-complement Harmony2 batch integration, shared HNSW-KNN
-    and Jaccard SNN clustering, single-pass multi-layer Wilcoxon differential
-    expression (including zero-threshold full-genome GSEA mode with
-    underflow-proof log10 p-values), exact UCell and AddModuleScore gene-set
-    scoring, pseudobulk aggregation, sparse Pearson/Spearman correlation scans,
-    and scIB LISI integration metrics without collapsing 32-bit sparse limits.
+    SingleCellExperiment, and raw sparse matrices). Covers parallel 10X/SeekGene
+    matrix and ZIP ingestion with automatic Ensembl cross-reference gene
+    alignment, zero-copy IVF-Flat SIMD doublet detection, 40-core zero-copy
+    slab-parallel FSCR v2 RDS serialization, zero-dense sparse-plus-low-rank
+    randomized SVD with Frisch-Waugh-Lovell exact covariate regression,
+    analytical Negative Binomial Pearson residuals, native OpenMP
+    Schur-complement Harmony2 batch integration, shared HNSW-KNN and Jaccard
+    SNN clustering, single-pass multi-layer Wilcoxon differential expression
+    (including zero-threshold full-genome GSEA mode with underflow-proof log10
+    p-values), exact UCell and AddModuleScore gene-set scoring, pseudobulk
+    aggregation, sparse Pearson/Spearman correlation scans, scIB LISI metrics,
+    and a 13-family transparent Seurat/IO drop-in acceleration layer.
 License: MIT + file LICENSE
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
