@@ -111,13 +111,34 @@ fastsc_get_counts_list <- function(obj, assay = "RNA") {
       cells <- unlist(lapply(lyrs, function(l) SeuratObject::Cells(ass, layer = l)), use.names = FALSE)
       out <- lapply(lyrs, function(l) {
         m <- ass@layers[[l]]
-        if (is.null(m) || nrow(m) != length(genes)) {
+        lyr_genes <- tryCatch(SeuratObject::Features(ass, layer = l), error = function(e) base::rownames(m))
+        if (is.null(m)) {
           m <- SeuratObject::LayerData(ass, layer = l)
+          if (is.null(lyr_genes)) lyr_genes <- base::rownames(m)
         }
         if (base::inherits(m, "IterableMatrix")) {
           m <- methods::as(m, "dgCMatrix")
         } else if (!base::inherits(m, "dgCMatrix")) {
           m <- methods::as(m, "dgCMatrix")
+        }
+        # Zero-copy fast path when layer rows match assay genes in identical order;
+        # otherwise remap sparse rows onto the unified assay gene universe to prevent
+        # silent row misalignment across disjoint-gene multi-layer Seurat v5 objects!
+        if (!is.null(lyr_genes) &&
+            (length(lyr_genes) != length(genes) || !identical(lyr_genes, genes))) {
+          if (nrow(m) != length(lyr_genes)) {
+            m <- SeuratObject::LayerData(ass, layer = l)
+            if (!base::inherits(m, "dgCMatrix")) m <- methods::as(m, "dgCMatrix")
+            lyr_genes <- base::rownames(m)
+          }
+          idx <- base::match(lyr_genes, genes)
+          valid_r <- !is.na(idx)
+          P <- Matrix::sparseMatrix(
+            i = idx[valid_r], j = which(valid_r), x = 1.0,
+            dims = c(length(genes), nrow(m))
+          )
+          m <- methods::as(P %*% m, "dgCMatrix")
+          base::rownames(m) <- genes
         }
         m
       })

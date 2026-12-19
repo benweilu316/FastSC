@@ -9,7 +9,7 @@ fast_saveRDS(
   file,
   threads = fastsc_threads(track = "latency"),
   level = 3L,
-  format = c("fastsc", "zstd", "rds"),
+  format = c("fastsc", "gzip", "zstd", "rds"),
   slab_min_bytes = 1048576
 )
 }
@@ -24,7 +24,8 @@ fast_saveRDS(
 speed/ratio tradeoff, \code{1L} maximizes raw throughput).}
 
 \item{format}{Serialization container: \code{"fastsc"} (default, 40-core zero-copy
-parallel read + write), \code{"zstd"} (legacy single-stream zstd RDS), or \code{"rds"}.}
+parallel read + write), \code{"gzip"} (universal standard gzip accelerated via
+\code{pigz}/\code{igzip}), \code{"zstd"} (legacy single-stream zstd RDS), or \code{"rds"}.}
 
 \item{slab_min_bytes}{Minimum vector byte size eligible for zero-copy parallel
 slab extraction in \code{"fastsc"} mode (default \code{1048576}, i.e., 1 MiB).}

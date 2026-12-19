@@ -140,13 +140,8 @@ fastsc_integrate_cluster_umap <- function(obj,
   snn <- fast_snn_from_knn_cpp(knn$idx, prune_snn = 1.0 / 15.0, n_threads = th)
   timings$snn_sec <- proc.time()[3] - t0
 
-  # 4. Parallel C-igraph Leiden / Louvain across all resolutions + singleton merge
+  # 4. Native OpenMP C++ CSR Louvain (zero igraph overhead!) or parallel C-igraph Leiden
   t0 <- proc.time()[3]
-  edges_mat <- base::cbind(snn$from, snn$to)
-  g <- igraph::graph_from_edgelist(edges_mat, directed = FALSE)
-  if (igraph::vcount(g) < n_cells) g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
-  igraph::E(g)$weight <- snn$weight
-
   merge_singletons <- function(cl, knn_idx, min_sz = 10L) {
     cl <- as.integer(cl)
     tb <- base::table(cl)
@@ -173,30 +168,48 @@ fastsc_integrate_cluster_umap <- function(obj,
     base::match(cl, ord_cl) - 1L
   }
 
-  res_cores <- if (.Platform$OS.type == "unix" && length(resolutions) > 1L) {
-    min(length(resolutions), max(1L, as.integer(floor(th / 4))))
+  if (cluster_alg == "louvain") {
+    snn_dgC <- Matrix::sparseMatrix(
+      i = snn$from, j = snn$to, x = snn$weight, dims = c(n_cells, n_cells)
+    )
+    n_st <- max(2L, min(8L, as.integer(floor(th / max(1L, length(resolutions))))))
+    lv_res <- fast_louvain_cpp(
+      snn_mat          = snn_dgC,
+      resolutions      = as.numeric(resolutions),
+      n_start          = n_st,
+      n_iter           = 10L,
+      seed             = as.integer(seed),
+      group_singletons = (as.integer(min_cluster_size) <= 1L),
+      n_threads        = th
+    )
+    cl_list <- lapply(lv_res$clusters, function(raw_cl) {
+      merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
+    })
   } else {
-    1L
-  }
-  cl_fun <- function(r) {
-    set.seed(seed)
-    raw_cl <- if (cluster_alg == "leiden") {
-      as.integer(igraph::membership(
+    edges_mat <- base::cbind(snn$from, snn$to)
+    g <- igraph::graph_from_edgelist(edges_mat, directed = FALSE)
+    if (igraph::vcount(g) < n_cells) g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
+    igraph::E(g)$weight <- snn$weight
+
+    res_cores <- if (.Platform$OS.type == "unix" && length(resolutions) > 1L) {
+      min(length(resolutions), max(1L, as.integer(floor(th / 4))))
+    } else {
+      1L
+    }
+    cl_fun <- function(r) {
+      set.seed(seed)
+      raw_cl <- as.integer(igraph::membership(
         igraph::cluster_leiden(g, objective_function = "modularity",
                                weights = igraph::E(g)$weight,
                                resolution = r, n_iterations = 2L)
       )) - 1L
-    } else {
-      as.integer(igraph::membership(
-        igraph::cluster_louvain(g, weights = igraph::E(g)$weight, resolution = r)
-      )) - 1L
+      merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
     }
-    merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
-  }
-  cl_list <- if (res_cores > 1L) {
-    parallel::mclapply(resolutions, cl_fun, mc.cores = res_cores)
-  } else {
-    lapply(resolutions, cl_fun)
+    cl_list <- if (res_cores > 1L) {
+      parallel::mclapply(resolutions, cl_fun, mc.cores = res_cores)
+    } else {
+      lapply(resolutions, cl_fun)
+    }
   }
   names(cl_list) <- paste0("fast_", cluster_alg, "_res.", resolutions)
   for (nm in names(cl_list)) obj@meta.data[[nm]] <- factor(cl_list[[nm]])

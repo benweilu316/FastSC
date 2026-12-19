@@ -178,6 +178,23 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// fast_louvain_cpp
+List fast_louvain_cpp(const S4& snn_mat, const NumericVector& resolutions, int n_start, int n_iter, int seed, bool group_singletons, int n_threads);
+RcppExport SEXP _FastSC_fast_louvain_cpp(SEXP snn_matSEXP, SEXP resolutionsSEXP, SEXP n_startSEXP, SEXP n_iterSEXP, SEXP seedSEXP, SEXP group_singletonsSEXP, SEXP n_threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const S4& >::type snn_mat(snn_matSEXP);
+    Rcpp::traits::input_parameter< const NumericVector& >::type resolutions(resolutionsSEXP);
+    Rcpp::traits::input_parameter< int >::type n_start(n_startSEXP);
+    Rcpp::traits::input_parameter< int >::type n_iter(n_iterSEXP);
+    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< bool >::type group_singletons(group_singletonsSEXP);
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_louvain_cpp(snn_mat, resolutions, n_start, n_iter, seed, group_singletons, n_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // fast_harmony_cpp
 List fast_harmony_cpp(const NumericMatrix& Z_in, const IntegerMatrix& batch_mat, const IntegerVector& n_levels, const NumericVector& theta_vec, int nclust, double sigma, double alpha, double lambda_fixed, double lambda_min, double tau, double block_size, double batch_prop_cutoff, int max_iter_harmony, int max_iter_cluster, double eps_cluster, double eps_harmony, int n_threads, int seed);
 RcppExport SEXP _FastSC_fast_harmony_cpp(SEXP Z_inSEXP, SEXP batch_matSEXP, SEXP n_levelsSEXP, SEXP theta_vecSEXP, SEXP nclustSEXP, SEXP sigmaSEXP, SEXP alphaSEXP, SEXP lambda_fixedSEXP, SEXP lambda_minSEXP, SEXP tauSEXP, SEXP block_sizeSEXP, SEXP batch_prop_cutoffSEXP, SEXP max_iter_harmonySEXP, SEXP max_iter_clusterSEXP, SEXP eps_clusterSEXP, SEXP eps_harmonySEXP, SEXP n_threadsSEXP, SEXP seedSEXP) {
@@ -400,6 +417,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_FastSC_fast_gene_cor_cpp", (DL_FUNC) &_FastSC_fast_gene_cor_cpp, 7},
     {"_FastSC_fast_snn_from_knn_cpp", (DL_FUNC) &_FastSC_fast_snn_from_knn_cpp, 3},
     {"_FastSC_fast_lisi_cpp", (DL_FUNC) &_FastSC_fast_lisi_cpp, 6},
+    {"_FastSC_fast_louvain_cpp", (DL_FUNC) &_FastSC_fast_louvain_cpp, 7},
     {"_FastSC_fast_harmony_cpp", (DL_FUNC) &_FastSC_fast_harmony_cpp, 18},
     {"_FastSC_fast_read_10x_headers_cpp", (DL_FUNC) &_FastSC_fast_read_10x_headers_cpp, 3},
     {"_FastSC_fast_read_10x_matrices_cpp", (DL_FUNC) &_FastSC_fast_read_10x_matrices_cpp, 15},

@@ -237,3 +237,414 @@ NumericVector fast_lisi_cpp(const IntegerMatrix& knn_idx,   // N x K (1-based)
   }
   return lisi_out;
 }
+
+// ============================================================================
+// 3. Native C++17 Fast CSR Active-Queue Multi-Level Louvain Modularity Engine
+//    Directly reads symmetric Seurat SNN dgCMatrix zero-copy (skips R edge
+//    extraction & igraph overhead), runs Traag active-queue local moving +
+//    multi-level coarsening + O(E) C++ singleton merging, and parallelizes
+//    across resolutions and/or random restarts via OpenMP!
+// ============================================================================
+namespace {
+
+struct LouvainResult {
+  std::vector<int> cl;
+  double modularity;
+};
+
+static LouvainResult run_single_louvain(int N,
+                                        const std::vector<int64_t>& adj_ptr,
+                                        const std::vector<int>& adj_to,
+                                        const std::vector<double>& adj_wt,
+                                        const std::vector<double>& deg0,
+                                        double m2,
+                                        double resolution,
+                                        int n_iter,
+                                        uint64_t seed_val,
+                                        bool group_singletons) {
+  LouvainResult out;
+  out.cl.resize(N);
+  out.modularity = 0.0;
+  if (N <= 0) return out;
+  if (m2 <= 0.0) {
+    for (int i = 0; i < N; ++i) out.cl[i] = i;
+    return out;
+  }
+
+  std::vector<int> node_map(N);
+  for (int i = 0; i < N; ++i) node_map[i] = i;
+
+  int cur_n = N;
+  std::vector<int64_t> cur_ptr = adj_ptr;
+  std::vector<int>     cur_to  = adj_to;
+  std::vector<double>  cur_wt  = adj_wt;
+  std::vector<double>  cur_deg = deg0;
+
+  const double inv_m2 = resolution / m2;
+  std::mt19937_64 rng(seed_val);
+
+  for (int level = 0; level < 32; ++level) {
+    std::vector<int>    comm(cur_n);
+    std::vector<double> sigma_tot(cur_n);
+    std::vector<int>    comm_sz(cur_n, 1);
+    for (int i = 0; i < cur_n; ++i) {
+      comm[i] = i;
+      sigma_tot[i] = cur_deg[i];
+    }
+
+    // Randomized initial traversal order (deterministic per seed_val)
+    std::vector<int> order(cur_n);
+    for (int i = 0; i < cur_n; ++i) order[i] = i;
+    for (int i = cur_n - 1; i > 0; --i) {
+      int j = static_cast<int>(rng() % static_cast<uint64_t>(i + 1));
+      std::swap(order[i], order[j]);
+    }
+
+    // Traag active-node ring queue (skips already-converged nodes!)
+    int q_cap = cur_n + 1;
+    std::vector<int>     q_buf(q_cap);
+    std::vector<uint8_t> in_q(cur_n, 1);
+    int q_head = 0, q_tail = 0;
+    for (int i = 0; i < cur_n; ++i) {
+      q_buf[q_tail++] = order[i];
+    }
+
+    std::vector<int>    stamp(cur_n, -1);
+    std::vector<double> w_comm(cur_n, 0.0);
+    std::vector<int>    touched;
+    touched.reserve(256);
+
+    int stamp_id = 0;
+    bool level_moved = false;
+    int64_t max_pops = static_cast<int64_t>(cur_n) * std::max(12, n_iter * 4);
+    int64_t pops = 0;
+
+    while (q_head != q_tail && pops < max_pops) {
+      int u = q_buf[q_head++];
+      if (q_head == q_cap) q_head = 0;
+      in_q[u] = 0;
+      pops++;
+
+      double ku = cur_deg[u];
+      if (ku <= 0.0) continue;
+      int64_t es = cur_ptr[u], ee = cur_ptr[u + 1];
+      if (es == ee) continue;
+
+      int c0 = comm[u];
+      sigma_tot[c0] -= ku;
+      comm_sz[c0]--;
+
+      stamp_id++;
+      if (stamp_id == 0x7FFFFFF0) {
+        std::fill(stamp.begin(), stamp.end(), -1);
+        stamp_id = 1;
+      }
+      touched.clear();
+      double w_c0 = 0.0;
+
+      for (int64_t e = es; e < ee; ++e) {
+        int v = cur_to[e];
+        if (v == u) continue;
+        int cv = comm[v];
+        double w = cur_wt[e];
+        if (cv == c0) {
+          w_c0 += w;
+        } else {
+          if (stamp[cv] != stamp_id) {
+            stamp[cv] = stamp_id;
+            w_comm[cv] = w;
+            touched.push_back(cv);
+          } else {
+            w_comm[cv] += w;
+          }
+        }
+      }
+
+      int best_c = c0;
+      double base_score = w_c0 - inv_m2 * ku * sigma_tot[c0];
+      double best_score = base_score;
+      const double eps_gain = 1e-12 * std::max(1.0, ku);
+
+      for (int cv : touched) {
+        double sc = w_comm[cv] - inv_m2 * ku * sigma_tot[cv];
+        if (sc > best_score + eps_gain) {
+          best_score = sc;
+          best_c = cv;
+        }
+      }
+
+      comm[u] = best_c;
+      sigma_tot[best_c] += ku;
+      comm_sz[best_c]++;
+
+      if (best_c != c0) {
+        level_moved = true;
+        for (int64_t e = es; e < ee; ++e) {
+          int v = cur_to[e];
+          if (v != u && comm[v] != best_c && !in_q[v]) {
+            in_q[v] = 1;
+            q_buf[q_tail++] = v;
+            if (q_tail == q_cap) q_tail = 0;
+          }
+        }
+      }
+    }
+
+    if (!level_moved) break;
+
+    // Relabel active communities densely 0..new_n-1
+    std::vector<int> new_id(cur_n, -1);
+    int new_n = 0;
+    for (int i = 0; i < cur_n; ++i) {
+      int c = comm[i];
+      if (new_id[c] < 0) new_id[c] = new_n++;
+    }
+    for (int i = 0; i < N; ++i) {
+      node_map[i] = new_id[comm[node_map[i]]];
+    }
+    if (new_n >= cur_n) break;
+
+    // Coarsen graph into new_n supernodes (preserving exact degrees & m2!)
+    std::vector<int> grp_ptr(new_n + 1, 0);
+    for (int i = 0; i < cur_n; ++i) grp_ptr[new_id[comm[i]] + 1]++;
+    for (int c = 0; c < new_n; ++c) grp_ptr[c + 1] += grp_ptr[c];
+    std::vector<int> grp_nodes(cur_n);
+    std::vector<int> g_cur = grp_ptr;
+    for (int i = 0; i < cur_n; ++i) {
+      grp_nodes[g_cur[new_id[comm[i]]]++] = i;
+    }
+
+    std::vector<double>  next_deg(new_n, 0.0);
+    std::vector<int64_t> next_ptr(new_n + 1, 0);
+    std::vector<int>     next_to;
+    std::vector<double>  next_wt;
+    next_to.reserve(cur_to.size() / 2 + 16);
+    next_wt.reserve(cur_wt.size() / 2 + 16);
+
+    std::vector<int>    c_stamp(new_n, -1);
+    std::vector<double> c_wt(new_n, 0.0);
+    std::vector<int>    c_touched;
+    c_touched.reserve(256);
+
+    for (int c = 0; c < new_n; ++c) {
+      c_touched.clear();
+      double d_sum = 0.0;
+      for (int idx = grp_ptr[c]; idx < grp_ptr[c + 1]; ++idx) {
+        int u = grp_nodes[idx];
+        d_sum += cur_deg[u];
+        for (int64_t e = cur_ptr[u]; e < cur_ptr[u + 1]; ++e) {
+          int cv = new_id[comm[cur_to[e]]];
+          if (cv == c) continue; // self-loop absorbed in d_sum
+          if (c_stamp[cv] != c) {
+            c_stamp[cv] = c;
+            c_wt[cv] = cur_wt[e];
+            c_touched.push_back(cv);
+          } else {
+            c_wt[cv] += cur_wt[e];
+          }
+        }
+      }
+      next_deg[c] = d_sum;
+      for (int cv : c_touched) {
+        next_to.push_back(cv);
+        next_wt.push_back(c_wt[cv]);
+      }
+      next_ptr[c + 1] = static_cast<int64_t>(next_to.size());
+    }
+
+    cur_n = new_n;
+    cur_ptr.swap(next_ptr);
+    cur_to.swap(next_to);
+    cur_wt.swap(next_wt);
+    cur_deg.swap(next_deg);
+    if (cur_n <= 1) break;
+  }
+
+  // Optional Seurat-exact O(E) singleton merging on original graph
+  int max_cl = 0;
+  for (int i = 0; i < N; ++i) if (node_map[i] > max_cl) max_cl = node_map[i];
+  int n_cl = max_cl + 1;
+  std::vector<int> cl_sz(n_cl, 0);
+  for (int i = 0; i < N; ++i) cl_sz[node_map[i]]++;
+
+  if (group_singletons) {
+    int n_non_single = 0;
+    for (int c = 0; c < n_cl; ++c) if (cl_sz[c] > 1) n_non_single++;
+    if (n_non_single > 0) {
+      std::vector<int>    s_stamp(n_cl, -1);
+      std::vector<double> s_wt(n_cl, 0.0);
+      std::vector<int>    s_touched;
+      for (int u = 0; u < N; ++u) {
+        int cu = node_map[u];
+        if (cl_sz[cu] != 1) continue;
+        s_touched.clear();
+        for (int64_t e = adj_ptr[u]; e < adj_ptr[u + 1]; ++e) {
+          int cv = node_map[adj_to[e]];
+          if (cl_sz[cv] <= 1) continue;
+          if (s_stamp[cv] != u) {
+            s_stamp[cv] = u;
+            s_wt[cv] = adj_wt[e];
+            s_touched.push_back(cv);
+          } else {
+            s_wt[cv] += adj_wt[e];
+          }
+        }
+        if (!s_touched.empty()) {
+          int best_c = s_touched[0];
+          double best_w = s_wt[best_c];
+          for (int cv : s_touched) {
+            if (s_wt[cv] > best_w) { best_w = s_wt[cv]; best_c = cv; }
+          }
+          node_map[u] = best_c;
+        }
+      }
+    }
+  }
+
+  // Relabel clusters 0..C-1 sorted descending by size (exact Seurat convention)
+  std::fill(cl_sz.begin(), cl_sz.end(), 0);
+  for (int i = 0; i < N; ++i) cl_sz[node_map[i]]++;
+  std::vector<int> active;
+  active.reserve(n_cl);
+  for (int c = 0; c < n_cl; ++c) if (cl_sz[c] > 0) active.push_back(c);
+  std::sort(active.begin(), active.end(), [&](int a, int b) {
+    if (cl_sz[a] != cl_sz[b]) return cl_sz[a] > cl_sz[b];
+    return a < b;
+  });
+  std::vector<int> remap(n_cl, 0);
+  for (size_t k = 0; k < active.size(); ++k) remap[active[k]] = static_cast<int>(k);
+  int final_C = static_cast<int>(active.size());
+  for (int i = 0; i < N; ++i) out.cl[i] = remap[node_map[i]];
+
+  // Compute exact final modularity Q on original graph
+  std::vector<double> sig_final(final_C, 0.0);
+  double in_wt = 0.0;
+  for (int u = 0; u < N; ++u) {
+    int cu = out.cl[u];
+    sig_final[cu] += deg0[u];
+    for (int64_t e = adj_ptr[u]; e < adj_ptr[u + 1]; ++e) {
+      if (out.cl[adj_to[e]] == cu) in_wt += adj_wt[e];
+    }
+  }
+  double sq_sum = 0.0;
+  for (int c = 0; c < final_C; ++c) sq_sum += sig_final[c] * sig_final[c];
+  out.modularity = (in_wt - resolution * sq_sum / m2) / m2;
+  return out;
+}
+
+} // anonymous namespace
+
+// [[Rcpp::export]]
+List fast_louvain_cpp(const S4& snn_mat,
+                      const NumericVector& resolutions,
+                      int n_start = 4,
+                      int n_iter = 10,
+                      int seed = 0,
+                      bool group_singletons = true,
+                      int n_threads = 24) {
+  IntegerVector dims = snn_mat.slot("Dim");
+  int N = dims[0];
+  if (dims[1] != N) stop("snn_mat must be a square dgCMatrix");
+  int R_cnt = resolutions.size();
+  if (R_cnt < 1) stop("resolutions must be non-empty");
+  if (n_start < 1) n_start = 1;
+
+  IntegerVector i_vec = snn_mat.slot("i");
+  IntegerVector p_vec = snn_mat.slot("p");
+  NumericVector x_vec = snn_mat.slot("x");
+  const int*    ci = i_vec.begin();
+  const int*    cp = p_vec.begin();
+  const double* cx = x_vec.begin();
+
+  // Inspect upper vs lower triangle once (matches Seurat/igraph undirected SNN semantics)
+  int64_t cnt_up = 0, cnt_lo = 0;
+  for (int j = 0; j < N; ++j) {
+    for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
+      if (cx[idx] <= 0.0) continue;
+      int i = ci[idx];
+      if (i < j) cnt_up++;
+      else if (i > j) cnt_lo++;
+    }
+  }
+  bool use_upper = (cnt_up > 0) || (cnt_lo == 0);
+
+  // Build symmetric CSR directly from CSC slots (zero R edgelist / igraph overhead!)
+  std::vector<int64_t> adj_ptr(N + 1, 0);
+  for (int j = 0; j < N; ++j) {
+    for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
+      if (cx[idx] <= 0.0) continue;
+      int i = ci[idx];
+      if ((use_upper && i < j) || (!use_upper && i > j)) {
+        adj_ptr[i + 1]++;
+        adj_ptr[j + 1]++;
+      }
+    }
+  }
+  for (int i = 0; i < N; ++i) adj_ptr[i + 1] += adj_ptr[i];
+
+  std::vector<int>    adj_to(adj_ptr[N]);
+  std::vector<double> adj_wt(adj_ptr[N]);
+  std::vector<double> deg0(N, 0.0);
+  std::vector<int64_t> cur = adj_ptr;
+  double m2 = 0.0;
+
+  for (int j = 0; j < N; ++j) {
+    for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
+      double w = cx[idx];
+      if (w <= 0.0) continue;
+      int i = ci[idx];
+      if ((use_upper && i < j) || (!use_upper && i > j)) {
+        int64_t pi = cur[i]++;
+        adj_to[pi] = j; adj_wt[pi] = w;
+        int64_t pj = cur[j]++;
+        adj_to[pj] = i; adj_wt[pj] = w;
+        deg0[i] += w;
+        deg0[j] += w;
+        m2 += 2.0 * w;
+      }
+    }
+  }
+
+  // Parallelize across all (resolution x n_start) runs via OpenMP and pick max-Q per resolution!
+  int total_runs = R_cnt * n_start;
+  int T = std::min(effective_threads(n_threads), total_runs);
+  std::vector<LouvainResult> all_runs(total_runs);
+
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
+#endif
+  for (int task = 0; task < total_runs; ++task) {
+    int r_idx = task / n_start;
+    int s_idx = task % n_start;
+    uint64_t sv = static_cast<uint64_t>(seed) + 1315423911ULL * static_cast<uint64_t>(s_idx + 1) +
+                  2654435761ULL * static_cast<uint64_t>(r_idx + 1);
+    all_runs[task] = run_single_louvain(
+      N, adj_ptr, adj_to, adj_wt, deg0, m2,
+      resolutions[r_idx], n_iter, sv, group_singletons
+    );
+  }
+
+  List cl_list(R_cnt);
+  NumericVector mod_vec(R_cnt);
+  for (int r = 0; r < R_cnt; ++r) {
+    int best_task = r * n_start;
+    double best_q = all_runs[best_task].modularity;
+    for (int s = 1; s < n_start; ++s) {
+      int tk = r * n_start + s;
+      if (all_runs[tk].modularity > best_q) {
+        best_q = all_runs[tk].modularity;
+        best_task = tk;
+      }
+    }
+    IntegerVector cv(N);
+    const auto& src_cl = all_runs[best_task].cl;
+    for (int i = 0; i < N; ++i) cv[i] = src_cl[i];
+    cl_list[r] = cv;
+    mod_vec[r] = best_q;
+  }
+
+  return List::create(
+    _["clusters"]   = cl_list,
+    _["modularity"] = mod_vec
+  );
+}

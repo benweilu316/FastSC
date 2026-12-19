@@ -332,39 +332,114 @@ List fast_pseudobulk_cpp(const List& counts_list,
   double* log_ptr = out_mean_log.begin();
   double* pct_ptr = out_pct.begin();
 
+  // Fast cell-parallel path when n_groups < T (e.g., 3-16 samples on 50k-500k cells):
+  // keeps all 40 cores saturated instead of idling (T - n_groups) cores!
+  size_t per_t_elems = static_cast<size_t>(G) * static_cast<size_t>(n_groups);
+  bool use_cell_par = (T > 1) && (n_groups < T) && (n_groups <= 32) &&
+                      (g_ptr[n_groups] >= 4096) &&
+                      (per_t_elems * static_cast<size_t>(T) * 24ULL <= (512ULL << 20));
+
+  if (use_cell_par) {
+    for (int m = 0; m < n_groups; ++m) {
+      out_ncells[m] = static_cast<int>(g_ptr[m + 1] - g_ptr[m]);
+    }
+    int64_t n_valid_cells = g_ptr[n_groups];
+    std::vector<int> cell_grp(n_valid_cells);
+    for (int m = 0; m < n_groups; ++m) {
+      for (int64_t p = g_ptr[m]; p < g_ptr[m + 1]; ++p) cell_grp[p] = m;
+    }
+
+    std::vector<std::vector<double>>  t_cnt(T, std::vector<double>(per_t_elems, 0.0));
+    std::vector<std::vector<double>>  t_log(T, std::vector<double>(per_t_elems, 0.0));
+    std::vector<std::vector<int32_t>> t_nz(T,  std::vector<int32_t>(per_t_elems, 0));
+
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
+    #pragma omp parallel num_threads(T)
 #endif
-  for (int m = 0; m < n_groups; ++m) {
-    int64_t s = g_ptr[m], e = g_ptr[m + 1];
-    int64_t nc = e - s;
-    out_ncells[m] = static_cast<int>(nc);
-    if (nc == 0) continue;
-
-    double* col_c = cnt_ptr + static_cast<size_t>(m) * G;
-    double* col_l = log_ptr + static_cast<size_t>(m) * G;
-    double* col_p = pct_ptr + static_cast<size_t>(m) * G;
-    std::vector<int64_t> nz_c(G, 0);
-
-    for (int64_t p = s; p < e; ++p) {
-      const auto& cr = g_cells[p];
-      const auto& v = views[cr.k];
-      double u = umi[cr.gcell];
-      double inv_u = (u > 0.0) ? (scale_factor / u) : 0.0;
-      int ps = v.p[cr.j], pe = v.p[cr.j + 1];
-      for (int idx = ps; idx < pe; ++idx) {
-        int g = v.i[idx];
-        double val = v.x[idx];
-        if (val == 0.0) continue;
-        col_c[g] += val;
-        col_l[g] += std::log1p(val * inv_u);
-        nz_c[g]  += 1;
+    {
+      int tid = current_thread_id();
+      double*  lc = t_cnt[tid].data();
+      double*  ll = t_log[tid].data();
+      int32_t* ln = t_nz[tid].data();
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 256)
+#endif
+      for (int64_t p = 0; p < n_valid_cells; ++p) {
+        int m = cell_grp[p];
+        size_t off_m = static_cast<size_t>(m) * static_cast<size_t>(G);
+        const auto& cr = g_cells[p];
+        const auto& v = views[cr.k];
+        double u = umi[cr.gcell];
+        double inv_u = (u > 0.0) ? (scale_factor / u) : 0.0;
+        int ps = v.p[cr.j], pe = v.p[cr.j + 1];
+        for (int idx = ps; idx < pe; ++idx) {
+          int g = v.i[idx];
+          double val = v.x[idx];
+          if (val == 0.0) continue;
+          size_t pos = off_m + static_cast<size_t>(g);
+          lc[pos] += val;
+          ll[pos] += std::log1p(val * inv_u);
+          ln[pos] += 1;
+        }
       }
     }
-    double inv_nc = 1.0 / static_cast<double>(nc);
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(T)
+#endif
     for (int g = 0; g < G; ++g) {
-      col_l[g] *= inv_nc;
-      col_p[g]  = static_cast<double>(nz_c[g]) * inv_nc;
+      for (int m = 0; m < n_groups; ++m) {
+        int64_t nc = g_ptr[m + 1] - g_ptr[m];
+        if (nc == 0) continue;
+        size_t pos = static_cast<size_t>(m) * static_cast<size_t>(G) + static_cast<size_t>(g);
+        double sc = 0.0, sl = 0.0;
+        int64_t sn = 0;
+        for (int t = 0; t < T; ++t) {
+          sc += t_cnt[t][pos];
+          sl += t_log[t][pos];
+          sn += t_nz[t][pos];
+        }
+        double inv_nc = 1.0 / static_cast<double>(nc);
+        cnt_ptr[pos] = sc;
+        log_ptr[pos] = sl * inv_nc;
+        pct_ptr[pos] = static_cast<double>(sn) * inv_nc;
+      }
+    }
+  } else {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
+#endif
+    for (int m = 0; m < n_groups; ++m) {
+      int64_t s = g_ptr[m], e = g_ptr[m + 1];
+      int64_t nc = e - s;
+      out_ncells[m] = static_cast<int>(nc);
+      if (nc == 0) continue;
+
+      double* col_c = cnt_ptr + static_cast<size_t>(m) * G;
+      double* col_l = log_ptr + static_cast<size_t>(m) * G;
+      double* col_p = pct_ptr + static_cast<size_t>(m) * G;
+      std::vector<int64_t> nz_c(G, 0);
+
+      for (int64_t p = s; p < e; ++p) {
+        const auto& cr = g_cells[p];
+        const auto& v = views[cr.k];
+        double u = umi[cr.gcell];
+        double inv_u = (u > 0.0) ? (scale_factor / u) : 0.0;
+        int ps = v.p[cr.j], pe = v.p[cr.j + 1];
+        for (int idx = ps; idx < pe; ++idx) {
+          int g = v.i[idx];
+          double val = v.x[idx];
+          if (val == 0.0) continue;
+          col_c[g] += val;
+          col_l[g] += std::log1p(val * inv_u);
+          nz_c[g]  += 1;
+        }
+      }
+      double inv_nc = 1.0 / static_cast<double>(nc);
+      for (int g = 0; g < G; ++g) {
+        col_l[g] *= inv_nc;
+        col_p[g]  = static_cast<double>(nz_c[g]) * inv_nc;
+      }
     }
   }
 

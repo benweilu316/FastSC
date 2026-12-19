@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 3.2.0](https://img.shields.io/badge/Version-3.2.0-2B6CB0.svg)](DESCRIPTION)
+[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -16,12 +16,20 @@
 
 ---
 
-## v3.2.0 重大升级：打通上游全部 5 大限速环节 + 13 族全链条零感加速
+## v3.2.1 实战盲测升级：原生多线程 C++ Louvain + 通用安全默认存盘 + 全面排雷
 
-在 v3.0/v3.1 下游百万级分析引擎的基础上，**v3.2.0** 彻底打通了单细胞从原始下机数据到存盘读取的最后一公里，且每一项均严守**质量一票否决**：
+经 5 大实战场景、最大 **43.5 万细胞 / 47 样本**真实多平台人类单细胞队列盲测打磨，**v3.2.1** 在全套 173 项单元测试全绿的基础上完成核心升级：
 
-1. **13 族（14 函数）全链条零改动透明接管（`fastsc_activate()`）**：拦截层由 6 族扩充至覆盖整条标准流程——`Read10X`、`RunPCA`、`RunHarmony`、`FindNeighbors`（共享 KNN 缓存）、`FindClusters`、`RunUMAP`、`FindMarkers`、`FindAllMarkers`、`AddModuleScore`、`AddModuleScore_UCell`/`ScoreSignatures_UCell`、`AggregateExpression`、`readRDS`、`saveRDS`，遇到不支持参数或 `SCT`/非标准归一化自动无感回退原版。
-2. **FSCR v2 零拷贝并行 Slab RDS 引擎（`fast_saveRDS` / `fast_readRDS`）**：100% CRAN 公开 C API，利用 Shadow-Tree 把 Seurat 对象里占 99.4% 体积的大原子向量（`>= 1 MiB`）零拷贝拆出并发 `zstd` 压/解，读盘直接写入 R 堆内存。实测 2.7 GB / 21.7 万细胞 Seurat v5 对象：**存盘 `7.62 秒`（相对 gzip `723 秒` 提速 `94.9×`）、读盘 `4.75 秒`（相对 gzip `80.9 秒` 提速 `17.0×`），且 `identical() == TRUE` 比特级一致！** 给合作者外发或跨平台传文件只需加一句 `saveRDS(obj, f, compress = "gzip")` 立刻写出标准 gzip RDS。
+* **原生多线程 C++17 CSR Louvain 聚类（`FindClusters(algorithm = 1)` & `fastsc_integrate_cluster_umap`）**：零拷贝直读 `dgCMatrix` 稀疏图，多起点并行取最大模块度 `Q`。真实队列头对头对比原版单线程 `igraph::cluster_louvain`：**5.6 万细胞再快 `15.6×`（`12.68s → 0.81s`，模块度 `Q: 0.9444 → 0.9448`）**、**43.5 万细胞再快 `20.9×`（`187.17s → 8.95s`，模块度 `Q: 0.9233 → 0.9240`）**！
+* **高精度主成分降维（`q_iter = 5, oversample = 30`）**：前 30 个主成分相对 Seurat 精确 SVD 的最大子空间夹角由 `16.20° → 0.79°`（前 10 仅 `0.0002°`，最小 `|r|: 0.9266 → 0.99993`），耗时仅 `1.23 秒`（比 Seurat 快 `34.4×`）。
+* **双轨 `saveRDS()`：默认通用标准 gzip（永不锁文件）+ 按需极速 FSCR v2**：Drop-In `saveRDS(obj, f)` 默认写出 **`pigz`/`igzip` 加速的标准通用 gzip（`1f 8b`，比原生快 `10.8×`，任何电脑的干净 R `base::readRDS()` 100% 直读）**；服务器内部存大对象需极致速度时，显式传 `saveRDS(obj, f, compress = "fastsc")` 或 `options(fastsc.saveRDS_format = "fastsc")` 即切换 **40 核 FSCR v2（存快 `92.5×` / 读快 `14–17×`）**。
+* **细胞级并行伪批量聚合**：少分组场景自动启用 OpenMP 细胞级并行（5.6 万–43.5 万细胞再快 `1.65×–2.25×`，数值误差严格 `0.0`）。
+* **全量边界加固**：修复 `split()` 多层对象按默认 `ident` 聚合对齐；修复未合并多层基因行序不交的稀疏行重映射；修复 `Read10X(gene.column = 1)` 完整保留带点基因名（如 `AL627309.1`）；修复含 `NA` 的 `FindAllMarkers` / `fastsc_doublet` 及 `min.cells.group` 过滤；`fastsc_align.sh` 新增自动探测 conda `STAR-avx2` 与可选 `--barcode-suffix`（如 `"-1"`）。
+
+### 核心 v3.2 上下游全链路能力
+
+1. **13 族（14 函数）全链条零改动透明接管（`fastsc_activate()`）**：覆盖 `Read10X`、`RunPCA`、`RunHarmony`、`FindNeighbors`（共享 KNN 缓存）、`FindClusters`、`RunUMAP`、`FindMarkers`、`FindAllMarkers`、`AddModuleScore`、`AddModuleScore_UCell`/`ScoreSignatures_UCell`、`AggregateExpression`、`readRDS`、`saveRDS`，遇到不支持参数或 `SCT`/非标准归一化自动无感回退原版。
+2. **双轨 RDS 引擎（`fast_saveRDS` / `fast_readRDS`）**：Drop-In 默认走多线程通用标准 gzip（`10.8×` 且 100% 跨环境直读）；显式指定 `compress = "fastsc"` 或 `fast_saveRDS()` 走 **FSCR v2** 零拷贝并行 Slab 引擎（存快 **`92–95×`** / 读快 **`14–17×`**，比特级 `identical() == TRUE`）。
 3. **多线程 10X / 嵌套 ZIP 读入 + 跨参考库 Ensembl ID 自动对齐（`fastsc_read_10x` / `fastsc_read_10x_batch`）**：底层 `libdeflate`/zlib 并行解析目录与嵌套 `.zip`，单遍顺手算完 QC（`nCount`/`nFeature`/`%MT`/`%RB`/`%HB`）并按 Ensembl ID 自动统一跨版本改名基因（`gene_align = "auto"`）。与 `Seurat::Read10X` 误差严格 **`0.0`**；44 样本（51.7 万原始胞 → 43.4 万质控胞、9.69 亿非零值）12 核仅 **`51.16 秒`**，合并 GRCh38-2020-A 与 GRCh38-2024-A 样本时无需任何外部对照表即自动救回 **`+12,907` 个改名基因**（含 `ENSG00000184584: STING1 <-> TMEM173`，UMI 精确 0 差）。
 4. **零拷贝 SIMD IVF-Flat 双胞体检测（`fastsc_doublet`）**：纯 C++ 零稠密 Scrublet（及可选 `hybrid` 模式），直接按样本列索引切片零拷贝计算。36,645 全细胞无截断对标 Python `scanpy.pp.scrublet`：**Pearson `r = 0.9724`、Spearman `rho = 0.9678`、AUROC = `0.9969`**，高 UMI 巨噬细胞大单细胞阴性对照零过杀；44 样本全队列 12 核仅 **`27.78 秒`（比 scanpy 快 `249×`）**！
 5. **对标 CellRanger 8 的 STARsolo 上游比对 + `/dev/shm` 防护托管（`fastsc_starsolo` / `fastsc_align.sh`）**：在真实 **7.39 亿条（3.70 亿双端）10X 5' v2 FASTQ** 上完成 5 路引擎头对头硬仗。默认 `10x_5p_r2` 16 核 **`45.4 分钟`**（对比 CellRanger 8.0.1 24 核 `286.9 分钟` 快 **`6.3×`**，内存降 73% 至 `30 GB`），**细胞 Jaccard `0.9966`、`log1p` Pseudobulk `r = 0.9972`（CPM `r = 0.9990`）、10 个核心标志基因最大偏差仅 `<2.5%`（`max |log2FC| = 0.035`）**；而 `piscem` / `kallisto` 因同源基因 `INS` 系统高估 `+31%~+34%` 且缺乏原生 `EmptyDrops_CR`，已带定量证据淘汰不作默认。
@@ -56,7 +64,7 @@ CXX17FLAGS = -O3 -march=native -funroll-loops -fPIC
 ```r
 FastSC::fastsc_status()
 # 看到 14 个原生函数全部亮起即部署成功：
-# [FastSC v3.2.0] Drop-in=ON | Threads: latency=40T / compute=24T (BLAS=1) | FSCR v2 (zstd)=YES | Functions (14): Read10X, RunPCA, RunHarmony, FindNeighbors, FindClusters, RunUMAP, FindMarkers, FindAllMarkers, AddModuleScore, AddModuleScore_UCell, ScoreSignatures_UCell, AggregateExpression, readRDS, saveRDS
+# [FastSC v3.2.1] Drop-in=ON | Threads: latency=40T / compute=24T (BLAS=1) | FSCR v2 (zstd)=YES | Functions (14): Read10X, RunPCA, RunHarmony, FindNeighbors, FindClusters, RunUMAP, FindMarkers, FindAllMarkers, AddModuleScore, AddModuleScore_UCell, ScoreSignatures_UCell, AggregateExpression, readRDS, saveRDS
 ```
 
 ---
@@ -82,7 +90,7 @@ obj <- NormalizeData(obj) |> FindVariableFeatures() |> ScaleData(vars.to.regress
 obj <- RunPCA(obj, npcs = 40)
 obj <- RunHarmony(obj, group.by.vars = "orig.ident", reduction.use = "pca")
 obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:30)   # 40 核 HNSW-KNN 并缓存图
-obj <- FindClusters(obj, resolution = 0.5)                    # 并行 C-igraph
+obj <- FindClusters(obj, resolution = 0.5)                    # 原生多线程 C++17 Louvain（再快 16–21 倍！）
 obj <- RunUMAP(obj, reduction = "harmony", dims = 1:30)       # 零冗余复用缓存 KNN！
 
 # 3. GSEA 全基因差异 & 全群 Marker -> 快 20–263 倍
@@ -93,12 +101,12 @@ all_mk <- FindAllMarkers(obj, only.pos = TRUE, min.pct = 0.1, logfc.threshold = 
 obj <- AddModuleScore(obj, features = list(c("CD3D", "CD3E", "CD8A")), name = "Tcell")
 obj <- AddModuleScore_UCell(obj, features = list(Exh = c("PDCD1", "LAG3", "TOX", "TCF7-")))
 
-# 5. Pseudobulk 聚合 -> 快 6 倍，免 JoinLayers()，整数计数零误差
+# 5. Pseudobulk 聚合 -> 细胞级并行 OpenMP，免 JoinLayers()，整数计数零误差
 pb <- AggregateExpression(obj, assays = "RNA", group.by = "orig.ident", return.seurat = FALSE)
 
-# 6. FSCR v2 秒级存盘读盘 -> 存快 95 倍 / 读快 17 倍，identical() == TRUE！
-saveRDS(obj, "cohort_done.rds")                            # 本地极速 FSCR v2（readRDS 自动秒读）
-saveRDS(obj, "for_collaborator.rds", compress = "gzip")    # 外发给未装 FastSC 合作者的标准 gzip 逃生阀！
+# 6. 双轨极速存盘读盘 -> 默认通用 gzip 永不锁文件 + 选配 92 倍 FSCR v2！
+saveRDS(obj, "cohort_done.rds")                            # 默认多线程标准 gzip（快 10.8×，任何干净 R 可直读！）
+saveRDS(obj, "atlas_fast.rds", compress = "fastsc")        # 选配 40 核 FSCR v2（存快 92.5× / 读快 14–17×，identical()==TRUE！）
 
 # 随时可一键还原回原版行为：
 # fastsc_deactivate()
@@ -110,15 +118,15 @@ saveRDS(obj, "for_collaborator.rds", compress = "gzip")    # 外发给未装 Fas
 | 2 | `RunPCA()` | 零稠密 SVD（自动感知前序 `ScaleData(vars.to.regress)` 并走精确 FWL 回归） | `SCT`/`integrated`、自定义 `weight.by.var` 等 |
 | 3 | `RunHarmony()` | 原生 Schur 补 FastHarmony2（同时兼容 Seurat 与矩阵、v0.1/v1 与 v2 参数） | 非标准对象签名 |
 | 4 | `FindNeighbors()` | 40 核 HNSW-KNN + 精确 Jaccard SNN，并缓存 KNN 给后续 `RunUMAP` 零冗余复用 | `compute.SNN = FALSE`、`return.neighbor = TRUE`、非默认度量 |
-| 5 | `FindClusters()` | 并行 C-igraph Louvain/Leiden，严格对齐 `seurat_clusters`/`Idents`/孤点合并 | 非支持 `algorithm`/`method` 或自定义 `modularity.fxn` |
+| 5 | `FindClusters()` | 原生多线程 C++17 CSR Louvain（快 16–21×、模块度更高）与并行 C-igraph Leiden，严格对齐 Seurat 5.4 | 非支持 `algorithm`/`method` 或自定义 `modularity.fxn` |
 | 6 | `RunUMAP()` | 自动复用 `FindNeighbors` 缓存 KNN + 多线程 `uwot` SGD（支持 cosine/euclidean） | 非 `uwot`、传 `features`、`return.model = TRUE`、`n.components != 2` |
-| 7 | `FindMarkers()` | 精确 Wilcoxon（支持 `logfc=0, min.pct=0` 全基因 GSEA），多送永不下溢 `log10_p_val` | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars` |
-| 8 | `FindAllMarkers()` | 精确 1-vs-Rest Wilcoxon，严格返回 Seurat 标准 7 列 `data.frame` | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars`、`node` |
+| 7 | `FindMarkers()` | 精确 Wilcoxon（支持 `logfc=0, min.pct=0` 全基因 GSEA、多层基因行自动重映射），多送 `log10_p_val` | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars` |
+| 8 | `FindAllMarkers()` | 精确 1-vs-Rest Wilcoxon（安全跳过 NA 与 `min.cells.group` 过滤），严格返回 Seurat 标准 7 列 | `test.use != "wilcox"`、`SCT`/`integrated`/自定义 `scale.factor`、`latent.vars`、`node` |
 | 9 | `AddModuleScore()` | 严格按 Seurat 规则写入 `<name>1, <name>2, ...` 元数据列 | `SCT`/自定义 `scale.factor`、自定义 `pool`、`k = TRUE`、`search = TRUE` |
 | 10 | `AddModuleScore_UCell()` / `ScoreSignatures_UCell()` | 与正牌 `UCell 2.6.2` 比特级一致（`0.000e+00` 误差），原生支持 `+`/`-` 基因与缺失基因 | `storeRanks = TRUE`、非 `"data"`/`"counts"` 层 |
-| 11 | `AggregateExpression()` | 整数计数零误差（`return.seurat = FALSE`），同时支持 Seurat v4 `slot` 与 v5 `layer` | `return.seurat = TRUE`、多 assay、`add.ident`、非 `"counts"` 层 |
+| 11 | `AggregateExpression()` | 细胞级并行整数计数零误差（安全对齐 `split()` 多层顺序），同时支持 Seurat v4 `slot` 与 v5 `layer` | `return.seurat = TRUE`、多 assay、`add.ident`、非 `"counts"` 层 |
 | 12 | `readRDS()` | 自动识别 FSCR v2/v1（40 核并行）、`zstd`、老 `gzip`（`igzip`/`pigz`）与未压缩 RDS | 非文件路径连接对象或指定 `refhook` |
-| 13 | `saveRDS()` | 默认走 FSCR v2（`identical()==TRUE`）；支持 `options(fastsc.saveRDS_format = "gzip")` | 显式传 `compress = "gzip"|"bzip2"|"xz"|FALSE`、`ascii = TRUE` 或连接对象（逃生阀） |
+| 13 | `saveRDS()` | 默认走多线程标准 gzip（`10.8×`，`base::readRDS` 可直读）；传 `compress = "fastsc"` 或 `options(fastsc.saveRDS_format = "fastsc")` 切 92.5× FSCR v2 | 显式传 `compress = "bzip2"|"xz"|FALSE`、`ascii = TRUE` 或连接对象 |
 
 <details>
 <summary><strong>进阶：想「整台服务器部署一次，以后所有人开 R 自动生效、连那 2 行都不用写」？</strong></summary>

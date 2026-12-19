@@ -37,14 +37,19 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
     stop("group_id1/cell_umi length mismatch");
   if (n_groups < 2) stop("n_groups must be >= 2");
 
-  std::vector<int32_t> grp(N);
+  std::vector<int32_t> grp(N, -1);
   std::vector<int64_t> grp_n(n_groups, 0);
+  int64_t N_valid = 0;
   for (int64_t j = 0; j < N; ++j) {
-    int g = group_id1[j] - 1;
-    if (g < 0 || g >= n_groups) stop("group_id1 out of range");
+    int g_in = group_id1[j];
+    if (g_in == NA_INTEGER || g_in <= 0) continue; // cleanly skip NA / excluded cells
+    int g = g_in - 1;
+    if (g >= n_groups) stop("group_id1 out of range");
     grp[j] = g;
     grp_n[g]++;
+    N_valid++;
   }
+  if (N_valid < 2) stop("Need at least 2 non-NA cells for fast_wilcox_multilayer_cpp");
   std::vector<int64_t> col_off(K + 1, 0);
   for (int k = 0; k < K; ++k) col_off[k + 1] = col_off[k] + views[k].ncol;
 
@@ -74,6 +79,7 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
     for (int t = 0; t < T; ++t) std::fill(t_cnt[t].begin(), t_cnt[t].begin() + bsz, 0);
     for (int k = 0; k < K; ++k) {
       const auto& v = views[k];
+      int64_t coff_cnt = col_off[k];
 #ifdef _OPENMP
       #pragma omp parallel num_threads(T)
 #endif
@@ -84,6 +90,7 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
         #pragma omp for schedule(static)
 #endif
         for (int j = 0; j < v.ncol; ++j) {
+          if (grp[coff_cnt + j] < 0) continue;
           int s = v.p[j], e = v.p[j + 1];
           int idx = static_cast<int>(std::lower_bound(v.i + s, v.i + e, g0) - v.i);
           for (; idx < e && v.i[idx] < g1; ++idx) {
@@ -120,9 +127,10 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
         #pragma omp for schedule(static)
 #endif
         for (int j = 0; j < v.ncol; ++j) {
+          int32_t gr = grp[coff + j];
+          if (gr < 0) continue;
           double u = umi[coff + j];
           double inv_u = (u > 0.0) ? (scale_factor / u) : 0.0;
-          int32_t gr = grp[coff + j];
           int s = v.p[j], e = v.p[j + 1];
           int idx = static_cast<int>(std::lower_bound(v.i + s, v.i + e, g0) - v.i);
           for (; idx < e && v.i[idx] < g1; ++idx) {
@@ -158,7 +166,7 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
         std::fill(sum_expr.begin(), sum_expr.end(), 0.0);
         std::fill(nz_grp.begin(), nz_grp.end(), 0);
 
-        int64_t n_zero = N - nz;
+        int64_t n_zero = N_valid - nz;
         double zero_midrank = 0.5 * static_cast<double>(n_zero + 1);
         double tie_term = static_cast<double>(n_zero) *
                           (static_cast<double>(n_zero) * static_cast<double>(n_zero) - 1.0);
@@ -187,13 +195,13 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
         double total_expr = 0.0;
         for (int gr = 0; gr < n_groups; ++gr) total_expr += sum_expr[gr];
 
-        double Nd = static_cast<double>(N);
+        double Nd = static_cast<double>(N_valid);
         double tie_corr = 1.0 - tie_term / (Nd * (Nd * Nd - 1.0));
         int g_global = g0 + b;
 
         for (int gr = 0; gr < n_groups; ++gr) {
           int64_t n1 = grp_n[gr];
-          int64_t n2 = N - n1;
+          int64_t n2 = N_valid - n1;
           if (n1 == 0 || n2 == 0) continue;
           int64_t z1 = n1 - nz_grp[gr];
           double R1 = sum_rank[gr] + static_cast<double>(z1) * zero_midrank;

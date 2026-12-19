@@ -37,14 +37,15 @@ functions automatically execute on FastSC's exact C++17/OpenMP kernels with
 Covers all \strong{13 verified drop-in families}:
 \itemize{
 \item \strong{I/O}: \code{readRDS()} (FSCR v2/v1 + \code{igzip}/\code{pigz} legacy gzip), \code{saveRDS()}
-(40-core zero-copy FSCR v2 by default; pass \code{compress = "gzip"} or set
-\code{options(fastsc.saveRDS_format = "gzip")} for universal collaborator export),
+(universal standard gzip accelerated via \code{pigz}/\code{igzip} by default so every
+clean R session can \code{base::readRDS()} it; pass \code{compress = "fastsc"} or set
+\code{options(fastsc.saveRDS_format = "fastsc")} for 40-core zero-copy FSCR v2),
 \code{Read10X()} (C++17 \code{libdeflate}/zlib reader with \code{.zip} support).
 \item \strong{Dimensionality Reduction & Integration}: \code{RunPCA()} (zero-dense SVD +
 FWL regression), \code{RunHarmony()} (24-core native FastHarmony2).
 \item \strong{Graph, Clustering & UMAP}: \code{FindNeighbors()} (40-core HNSW + Jaccard SNN
-with zero-redundant KNN caching), \code{FindClusters()} (parallel C-igraph
-Louvain/Leiden), \code{RunUMAP()} (40-core HNSW + parallel \code{uwot} SGD).
+with zero-redundant KNN caching), \code{FindClusters()} (native C++17 OpenMP CSR
+Louvain + parallel C-igraph Leiden), \code{RunUMAP()} (40-core HNSW + parallel \code{uwot} SGD).
 \item \strong{DE, Scoring & Pseudobulk}: \code{FindMarkers()}, \code{FindAllMarkers()},
 \code{AddModuleScore()}, \code{AddModuleScore_UCell()}, \code{ScoreSignatures_UCell()},
 and \code{AggregateExpression()}.

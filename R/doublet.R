@@ -332,15 +332,40 @@ fastsc_doublet <- function(obj,
       }
     }
 
-    if (is.null(bvec) || length(unique(bvec)) <= 1L) {
+    if (is.null(bvec) || length(unique(stats::na.omit(bvec))) <= 1L) {
+      valid_b <- if (is.null(bvec)) rep(TRUE, N_all) else !is.na(bvec)
       mat_full <- if (length(cl) == 1L) cl[[1L]] else do.call(cbind, cl)
       colnames(mat_full) <- cells_all
-      lbl <- if (is.null(bvec)) "all" else bvec[1L]
-      per_res <- list(run_one_matrix(mat_full, lbl, as.integer(seed)))
+      lbl <- if (is.null(bvec)) "all" else stats::na.omit(bvec)[1L]
+      if (is.na(lbl)) lbl <- "all"
+      if (all(valid_b)) {
+        per_res <- list(run_one_matrix(mat_full, lbl, as.integer(seed)))
+      } else {
+        v_idx <- which(valid_b)
+        na_idx <- which(!valid_b)
+        res_v <- run_one_matrix(mat_full, lbl, as.integer(seed), col_idx = v_idx, cell_names = cells_all[v_idx])
+        res_na <- list(
+          df = data.frame(
+            cell_id = cells_all[na_idx], batch = rep(NA_character_, length(na_idx)),
+            doublet_score = rep(NA_real_, length(na_idx)), scrublet_score = rep(NA_real_, length(na_idx)),
+            doublet_error = rep(NA_real_, length(na_idx)), z_score = rep(NA_real_, length(na_idx)),
+            predicted_doublet = rep(FALSE, length(na_idx)), stringsAsFactors = FALSE
+          ),
+          sm = data.frame(
+            batch = NA_character_, n_cells = length(na_idx), n_hvg = 0L,
+            expected_rate = NA_real_, threshold = NA_real_, threshold_source = "na_batch_skipped",
+            n_doublets = 0L, detected_rate = 0.0, detectable_fraction = NA_real_, sec = 0.0,
+            stringsAsFactors = FALSE
+          )
+        )
+        per_res <- list(res_v, res_na)
+      }
     } else {
-      # Zero-copy column-index view per batch — eliminates O(n_batches * nnz) matrix copies!
-      ub <- unique(bvec)
-      idx_list <- split(seq_len(N_all), factor(bvec, levels = ub))
+      # Zero-copy column-index view per batch — safely isolate NA batch entries without crashing!
+      na_idx <- which(is.na(bvec))
+      valid_mask <- !is.na(bvec)
+      ub <- unique(bvec[valid_mask])
+      idx_list <- split(which(valid_mask), factor(bvec[valid_mask], levels = ub))
       if (length(cl) == 1L) {
         mat_full <- cl[[1L]]
         if (!base::inherits(mat_full, "dgCMatrix")) mat_full <- methods::as(mat_full, "dgCMatrix")
@@ -378,6 +403,22 @@ fastsc_doublet <- function(obj,
             run_one_matrix(mat_b, b_name, as.integer(seed) + k - 1L)
           }
         })
+      }
+      if (length(na_idx) > 0L) {
+        per_res[[length(per_res) + 1L]] <- list(
+          df = data.frame(
+            cell_id = cells_all[na_idx], batch = rep(NA_character_, length(na_idx)),
+            doublet_score = rep(NA_real_, length(na_idx)), scrublet_score = rep(NA_real_, length(na_idx)),
+            doublet_error = rep(NA_real_, length(na_idx)), z_score = rep(NA_real_, length(na_idx)),
+            predicted_doublet = rep(FALSE, length(na_idx)), stringsAsFactors = FALSE
+          ),
+          sm = data.frame(
+            batch = NA_character_, n_cells = length(na_idx), n_hvg = 0L,
+            expected_rate = NA_real_, threshold = NA_real_, threshold_source = "na_batch_skipped",
+            n_doublets = 0L, detected_rate = 0.0, detectable_fraction = NA_real_, sec = 0.0,
+            stringsAsFactors = FALSE
+          )
+        )
       }
     }
   }

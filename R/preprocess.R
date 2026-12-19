@@ -25,7 +25,7 @@
 #'   post-regression residuals to unit variance (matching `Seurat::ScaleData`).
 #' @param n_hvg Number of highly variable genes (default `2000L`).
 #' @param npcs Number of principal components to compute (default `50L`).
-#' @param q_iter Number of randomized SVD power iterations (default `3L`).
+#' @param q_iter Number of randomized SVD power iterations (default `5L`).
 #' @param reduction_name Reduction name when returning a `DimReduc` (default `"pca"`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed for reproducible randomized SVD.
@@ -42,7 +42,7 @@ fastsc_norm_hvg_pca <- function(obj,
                                 scale_after_regress = TRUE,
                                 n_hvg = 2000L,
                                 npcs = 50L,
-                                q_iter = 3L,
+                                q_iter = 5L,
                                 reduction_name = "pca",
                                 threads = NULL,
                                 seed = 42L) {
@@ -124,7 +124,7 @@ fastsc_norm_hvg_pca <- function(obj,
       cov_mat = cov_mat,
       scale_after_regress = isTRUE(scale_after_regress),
       scale_factor = 1e4, clip_val = 10.0,
-      npcs = npcs, oversample = 20L, q_iter = as.integer(q_iter),
+      npcs = npcs, oversample = 30L, q_iter = as.integer(q_iter),
       n_threads = th_cmp, seed = as.integer(seed)
     )
     t_pca <- proc.time()[3] - t0
@@ -171,7 +171,7 @@ fastsc_norm_hvg_pca <- function(obj,
       cov_mat = cov_mat,
       scale_after_regress = isTRUE(scale_after_regress),
       scale_factor = 1e4, clip_val = clip_val,
-      npcs = npcs, oversample = 20L, q_iter = as.integer(q_iter),
+      npcs = npcs, oversample = 30L, q_iter = as.integer(q_iter),
       n_threads = th_cmp, seed = as.integer(seed)
     )
     t_pca <- proc.time()[3] - t0

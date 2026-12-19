@@ -37,6 +37,10 @@ fast_lisi_cpp <- function(knn_idx, knn_dist, label_id1, n_labels, perplexity = 3
     .Call(`_FastSC_fast_lisi_cpp`, knn_idx, knn_dist, label_id1, n_labels, perplexity, n_threads)
 }
 
+fast_louvain_cpp <- function(snn_mat, resolutions, n_start = 4L, n_iter = 10L, seed = 0L, group_singletons = TRUE, n_threads = 24L) {
+    .Call(`_FastSC_fast_louvain_cpp`, snn_mat, resolutions, n_start, n_iter, seed, group_singletons, n_threads)
+}
+
 fast_harmony_cpp <- function(Z_in, batch_mat, n_levels, theta_vec, nclust = 100L, sigma = 0.1, alpha = 0.2, lambda_fixed = -1.0, lambda_min = 1e-4, tau = 0.0, block_size = 0.05, batch_prop_cutoff = 1e-5, max_iter_harmony = 10L, max_iter_cluster = 20L, eps_cluster = 1e-4, eps_harmony = 1e-4, n_threads = 24L, seed = 42L) {
     .Call(`_FastSC_fast_harmony_cpp`, Z_in, batch_mat, n_levels, theta_vec, nclust, sigma, alpha, lambda_fixed, lambda_min, tau, block_size, batch_prop_cutoff, max_iter_harmony, max_iter_cluster, eps_cluster, eps_harmony, n_threads, seed)
 }

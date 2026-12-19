@@ -120,6 +120,9 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #' @param keep_bam Logical; emit sorted BAM (default `FALSE` for maximum throughput).
 #' @param features STARsolo feature mode (default `"GeneFull_Ex50pAS"`).
 #' @param star_bin Optional explicit path to `STAR-avx2` / `STAR`.
+#' @param barcode_suffix Optional suffix (e.g., `"-1"`) appended to
+#'   `filtered_feature_bc_matrix/barcodes.tsv.gz` for exact CellRanger/VDJ parity
+#'   (default `""`).
 #' @param dry_run Logical; if `TRUE`, returns the constructed command arguments
 #'   without executing (useful for verification and cross-platform tests).
 #' @return A list with `status`, `command`, `matrix_dir`, and `summary_file`.
@@ -137,6 +140,7 @@ fastsc_starsolo <- function(sample_id,
                             keep_bam = FALSE,
                             features = "GeneFull_Ex50pAS",
                             star_bin = NULL,
+                            barcode_suffix = "",
                             dry_run = FALSE) {
   chemistry <- match.arg(chemistry)
   shm_mode <- match.arg(shm_mode)
@@ -160,6 +164,9 @@ fastsc_starsolo <- function(sample_id,
   if (isTRUE(keep_shm)) args <- c(args, "--keep-shm")
   if (isTRUE(keep_bam)) args <- c(args, "--keep-bam")
   if (!is.null(star_bin) && nzchar(star_bin)) args <- c(args, "--star-bin", star_bin)
+  if (!is.null(barcode_suffix) && nzchar(barcode_suffix)) {
+    args <- c(args, "--barcode-suffix", as.character(barcode_suffix)[1L])
+  }
 
   matrix_dir <- file.path(path.expand(out_dir), "filtered_feature_bc_matrix")
   summary_file <- file.path(path.expand(out_dir), "fastsc_align_summary.tsv")

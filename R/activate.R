@@ -110,14 +110,15 @@
 #'
 #' Covers all **13 verified drop-in families**:
 #' * **I/O**: `readRDS()` (FSCR v2/v1 + `igzip`/`pigz` legacy gzip), `saveRDS()`
-#'   (40-core zero-copy FSCR v2 by default; pass `compress = "gzip"` or set
-#'   `options(fastsc.saveRDS_format = "gzip")` for universal collaborator export),
+#'   (universal standard gzip accelerated via `pigz`/`igzip` by default so every
+#'   clean R session can `base::readRDS()` it; pass `compress = "fastsc"` or set
+#'   `options(fastsc.saveRDS_format = "fastsc")` for 40-core zero-copy FSCR v2),
 #'   `Read10X()` (C++17 `libdeflate`/zlib reader with `.zip` support).
 #' * **Dimensionality Reduction & Integration**: `RunPCA()` (zero-dense SVD +
 #'   FWL regression), `RunHarmony()` (24-core native FastHarmony2).
 #' * **Graph, Clustering & UMAP**: `FindNeighbors()` (40-core HNSW + Jaccard SNN
-#'   with zero-redundant KNN caching), `FindClusters()` (parallel C-igraph
-#'   Louvain/Leiden), `RunUMAP()` (40-core HNSW + parallel `uwot` SGD).
+#'   with zero-redundant KNN caching), `FindClusters()` (native C++17 OpenMP CSR
+#'   Louvain + parallel C-igraph Leiden), `RunUMAP()` (40-core HNSW + parallel `uwot` SGD).
 #' * **DE, Scoring & Pseudobulk**: `FindMarkers()`, `FindAllMarkers()`,
 #'   `AddModuleScore()`, `AddModuleScore_UCell()`, `ScoreSignatures_UCell()`,
 #'   and `AggregateExpression()`.
@@ -343,8 +344,8 @@ fastsc_activate <- function(targets = c("Read10X",
                 scale_factor        = sf,
                 clip_val            = clip_val,
                 npcs                = npcs_use,
-                oversample          = 20L,
-                q_iter              = 3L,
+                oversample          = 30L,
+                q_iter              = 5L,
                 n_threads           = th_cmp,
                 seed                = as.integer(seed.use)
               )
@@ -645,62 +646,73 @@ fastsc_activate <- function(targets = c("Read10X",
           g_mat <- methods::as(object[[use_graph]], "dgCMatrix")
           n_cells <- ncol(g_mat)
           cells <- colnames(g_mat)
-
-          # Vectorized upper-triangle edge extraction directly from CSC slots
-          col_counts <- diff(g_mat@p)
-          jj <- rep.int(seq_len(n_cells), col_counts)
-          ii <- g_mat@i + 1L
-          ww <- g_mat@x
-          keep_e <- (ii < jj) & (ww > 0)
-          e_from <- ii[keep_e]
-          e_to   <- jj[keep_e]
-          e_wt   <- ww[keep_e]
-
-          g <- if (length(e_from) > 0L) {
-            igraph::graph_from_edgelist(cbind(e_from, e_to), directed = FALSE)
-          } else {
-            igraph::make_empty_graph(n = n_cells, directed = FALSE)
-          }
-          if (igraph::vcount(g) < n_cells) {
-            g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
-          }
-          if (length(e_wt) > 0L) igraph::E(g)$weight <- e_wt
-
           th <- fastsc_threads(track = "latency", n_cells = n_cells)
           res_vec <- as.numeric(resolution)
-          res_cores <- if (.Platform$OS.type == "unix" && length(res_vec) > 1L) {
-            min(length(res_vec), max(1L, as.integer(floor(th / 4))))
-          } else {
-            1L
-          }
           n_it <- max(2L, as.integer(n.iter))
-          cl_fun <- function(r) {
-            set.seed(as.integer(random.seed))
-            raw_cl <- if (alg_is_leiden) {
-              as.integer(igraph::membership(
+
+          if (alg_is_louvain) {
+            # Native C++17 OpenMP CSR Louvain directly on dgCMatrix (zero R edge/igraph build!)
+            n_st <- max(1L, min(as.integer(n.start), max(2L, as.integer(floor(th / max(1L, length(res_vec)))))))
+            n_st <- min(n_st, 10L)
+            lv_res <- fast_louvain_cpp(
+              snn_mat          = g_mat,
+              resolutions      = res_vec,
+              n_start          = n_st,
+              n_iter           = n_it,
+              seed             = as.integer(random.seed),
+              group_singletons = isTRUE(group.singletons),
+              n_threads        = th
+            )
+            cl_list <- lapply(lv_res$clusters, function(raw_cl) {
+              factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
+            })
+          } else {
+            # Vectorized upper-triangle edge extraction directly from CSC slots for C-igraph Leiden
+            col_counts <- diff(g_mat@p)
+            jj <- rep.int(seq_len(n_cells), col_counts)
+            ii <- g_mat@i + 1L
+            ww <- g_mat@x
+            keep_e <- (ii < jj) & (ww > 0)
+            e_from <- ii[keep_e]
+            e_to   <- jj[keep_e]
+            e_wt   <- ww[keep_e]
+
+            g <- if (length(e_from) > 0L) {
+              igraph::graph_from_edgelist(cbind(e_from, e_to), directed = FALSE)
+            } else {
+              igraph::make_empty_graph(n = n_cells, directed = FALSE)
+            }
+            if (igraph::vcount(g) < n_cells) {
+              g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
+            }
+            if (length(e_wt) > 0L) igraph::E(g)$weight <- e_wt
+
+            res_cores <- if (.Platform$OS.type == "unix" && length(res_vec) > 1L) {
+              min(length(res_vec), max(1L, as.integer(floor(th / 4))))
+            } else {
+              1L
+            }
+            cl_fun <- function(r) {
+              set.seed(as.integer(random.seed))
+              raw_cl <- as.integer(igraph::membership(
                 igraph::cluster_leiden(g, objective_function = leiden_obj,
                                        weights = if (length(e_wt) > 0L) igraph::E(g)$weight else NULL,
                                        resolution = r, n_iterations = n_it)
               )) - 1L
-            } else {
-              as.integer(igraph::membership(
-                igraph::cluster_louvain(g, weights = if (length(e_wt) > 0L) igraph::E(g)$weight else NULL,
-                                        resolution = r)
-              )) - 1L
+              if (isTRUE(group.singletons)) {
+                raw_cl <- .fastsc_group_singletons_graph(raw_cl, e_from, e_to, e_wt, n_cells)
+              } else {
+                tb <- base::table(raw_cl)
+                ord_cl <- as.integer(names(tb))[base::order(as.integer(tb), decreasing = TRUE)]
+                raw_cl <- base::match(raw_cl, ord_cl) - 1L
+              }
+              factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
             }
-            if (isTRUE(group.singletons)) {
-              raw_cl <- .fastsc_group_singletons_graph(raw_cl, e_from, e_to, e_wt, n_cells)
+            cl_list <- if (res_cores > 1L) {
+              parallel::mclapply(res_vec, cl_fun, mc.cores = res_cores)
             } else {
-              tb <- base::table(raw_cl)
-              ord_cl <- as.integer(names(tb))[base::order(as.integer(tb), decreasing = TRUE)]
-              raw_cl <- base::match(raw_cl, ord_cl) - 1L
+              lapply(res_vec, cl_fun)
             }
-            factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
-          }
-          cl_list <- if (res_cores > 1L) {
-            parallel::mclapply(res_vec, cl_fun, mc.cores = res_cores)
-          } else {
-            lapply(res_vec, cl_fun)
           }
 
           default_names <- paste0(use_graph, "_res.", resolution)
@@ -1060,6 +1072,18 @@ fastsc_activate <- function(targets = c("Read10X",
         }, error = function(e) FALSE)
 
         if (has_counts) {
+          id_raw <- SeuratObject::Idents(object)
+          tb_id <- base::table(id_raw)
+          mcg <- max(1L, as.integer(min.cells.group))
+          valid_grps <- names(tb_id)[as.integer(tb_id) >= mcg]
+          if (length(tb_id) < 2L || length(valid_grps) < 1L) {
+            return(data.frame(
+              p_val = numeric(0), avg_log2FC = numeric(0), pct.1 = numeric(0),
+              pct.2 = numeric(0), p_val_adj = numeric(0),
+              cluster = factor(character(0)), gene = character(0),
+              stringsAsFactors = FALSE
+            ))
+          }
           mc_gene <- if (as.numeric(min.pct) <= 0) 0L else 1L
           res <- fastsc_find_all_markers(
             obj             = object,
@@ -1073,6 +1097,11 @@ fastsc_activate <- function(targets = c("Read10X",
             min.cells.gene  = mc_gene,
             extra_cols      = FALSE
           )
+          small_grps <- names(tb_id)[as.integer(tb_id) < mcg]
+          if (length(small_grps) > 0L && nrow(res) > 0L) {
+            res <- res[!(as.character(res$cluster) %in% small_grps), , drop = FALSE]
+            res$cluster <- droplevels(res$cluster)
+          }
           if (!is.null(features)) res <- res[res$gene %in% features, , drop = FALSE]
           if (is.finite(return.thresh) && return.thresh < 1.0) {
             res <- res[res$p_val < return.thresh, , drop = FALSE]
@@ -1256,7 +1285,7 @@ fastsc_activate <- function(targets = c("Read10X",
           }, error = function(e) FALSE)
           if (has_counts) {
             pb <- if (identical(group.by, "ident")) {
-              fastsc_pseudobulk(object, group_vec = as.character(SeuratObject::Idents(object)), assay = use_assays)
+              fastsc_pseudobulk(object, group_vec = SeuratObject::Idents(object), assay = use_assays)
             } else {
               fastsc_pseudobulk(object, group.by = group.by, assay = use_assays, sep = "_")
             }
@@ -1296,7 +1325,7 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   # ==========================================================================
-  # 13. Drop-in saveRDS (40-core FSCR v2 default + compress="gzip" escape hatch!)
+  # 13. Drop-in saveRDS (Universal pigz/igzip gzip default + FSCR v2 opt-in!)
   # ==========================================================================
   if ("saveRDS" %in% targets) {
     drop_env$saveRDS <- function(object,
@@ -1310,19 +1339,27 @@ fastsc_activate <- function(targets = c("Read10X",
         is.null(refhook) &&
         (is.null(version) || identical(as.integer(version), 3L))
 
-      if (can_fast && (isTRUE(compress) || identical(compress, "fastsc") || identical(compress, "fscr"))) {
+      if (can_fast && (isTRUE(compress) ||
+                       identical(compress, "gzip") ||
+                       identical(compress, "fastsc") ||
+                       identical(compress, "fscr") ||
+                       identical(compress, "zstd"))) {
         fmt_opt <- if (identical(compress, "fastsc") || identical(compress, "fscr")) {
           "fastsc"
+        } else if (identical(compress, "gzip")) {
+          "gzip"
+        } else if (identical(compress, "zstd")) {
+          "zstd"
         } else {
-          as.character(getOption("fastsc.saveRDS_format", "fastsc"))[1L]
+          as.character(getOption("fastsc.saveRDS_format", "gzip"))[1L]
         }
-        if (fmt_opt %in% c("fastsc", "zstd")) {
+        if (fmt_opt %in% c("gzip", "fastsc", "zstd")) {
           fast_saveRDS(object = object, file = file, format = fmt_opt)
           return(invisible(NULL))
         }
       }
 
-      # Explicit compress = "gzip" / "bzip2" / "xz" / FALSE or connection -> base::saveRDS
+      # Explicit compress = "bzip2" / "xz" / FALSE, format = "base", or connection -> base::saveRDS
       base::saveRDS(
         object   = object,
         file     = file,

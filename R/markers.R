@@ -64,7 +64,11 @@ fastsc_find_markers <- function(obj,
 
   if (!is.null(group_vec)) {
     if (length(group_vec) != N) stop("group_vec length must equal total cell count N.")
-    grp_raw <- as.character(group_vec)
+    if (!is.null(names(group_vec)) && !is.null(cells) && all(cells %in% names(group_vec))) {
+      grp_raw <- as.character(group_vec[cells])
+    } else {
+      grp_raw <- as.character(group_vec)
+    }
   } else if (base::inherits(obj, "Seurat")) {
     grp_raw <- if (is.null(group.by)) {
       as.character(SeuratObject::Idents(obj)[cells])
@@ -189,7 +193,12 @@ fastsc_find_all_markers <- function(obj,
   th <- fastsc_threads(threads, track = "latency", n_cells = N)
 
   if (!is.null(group_vec)) {
-    grp_raw <- group_vec
+    if (length(group_vec) != N) stop("group_vec length must equal total cell count N.")
+    if (!is.null(names(group_vec)) && !is.null(cells) && all(cells %in% names(group_vec))) {
+      grp_raw <- group_vec[cells]
+    } else {
+      grp_raw <- group_vec
+    }
   } else if (base::inherits(obj, "Seurat")) {
     grp_raw <- if (is.null(group.by)) SeuratObject::Idents(obj)[cells] else obj@meta.data[cells, group.by]
   } else if (base::inherits(obj, "SummarizedExperiment")) {

@@ -27,15 +27,16 @@ fastsc_read_10x <- function(path,
   }
   gene_align <- if (identical(as.integer(gene_column), 1L)) "ensg" else "symbol"
   res <- fastsc_read_10x_batch(
-    paths          = path,
-    sample_ids     = "sample1",
-    gene_align     = gene_align,
-    join           = "union",
-    feature_type   = feature_type,
-    prepend_sample = FALSE,
-    unique_features = unique_features,
-    return_seurat  = FALSE,
-    threads        = threads
+    paths              = path,
+    sample_ids         = "sample1",
+    gene_align         = gene_align,
+    join               = "union",
+    feature_type       = feature_type,
+    prepend_sample     = FALSE,
+    unique_features    = unique_features,
+    strip_ensg_version = FALSE,
+    return_seurat      = FALSE,
+    threads            = threads
   )
   res$counts
 }
@@ -119,6 +120,7 @@ fastsc_read_10x_batch <- function(paths,
                                   rb_pattern = "^RP[SL]|^Rp[sl]",
                                   hb_pattern = "^HB[^(P)]|^Hb[^(p)]",
                                   max_nnz_per_chunk = 2000000000,
+                                  strip_ensg_version = TRUE,
                                   return_seurat = FALSE,
                                   threads = NULL) {
   gene_align <- match.arg(gene_align)
@@ -154,7 +156,13 @@ fastsc_read_10x_batch <- function(paths,
 
   # 2. Cross-reference ENSG-first / Symbol-fallback gene alignment
   t0 <- proc.time()[3]
-  strip_ensg <- function(x) sub("\\.[0-9]+$", "", x)
+  # Only strip trailing .N version from true Ensembl IDs (NEVER clobber dotted gene symbols like AL627309.1!)
+  strip_ensg <- function(x) {
+    if (!isTRUE(strip_ensg_version)) return(x)
+    is_e <- grepl("^ENS[A-Z]*G[0-9]+\\.[0-9]+$", x)
+    if (any(is_e)) x[is_e] <- sub("\\.[0-9]+$", "", x[is_e])
+    x
+  }
   is_ensg_vec <- function(x) {
     if (length(x) == 0L) return(FALSE)
     mean(grepl("^ENS[A-Z]*G[0-9]+", x)) > 0.5
@@ -176,7 +184,10 @@ fastsc_read_10x_batch <- function(paths,
     e_col <- if (length(c_ensg) > 0L) gm_df[[c_ensg[1L]]] else gm_df[[1L]]
     s_col <- if (length(c_sym) > 0L) gm_df[[c_sym[1L]]] else gm_df[[min(2L, ncol(gm_df))]]
     valid_m <- !is.na(e_col) & nzchar(e_col) & !is.na(s_col) & nzchar(s_col)
-    ext_ensg2sym <- stats::setNames(as.character(s_col[valid_m]), strip_ensg(as.character(e_col[valid_m])))
+    e_chr <- as.character(e_col[valid_m])
+    is_ev <- grepl("^ENS[A-Z]*G[0-9]+\\.[0-9]+$", e_chr)
+    if (any(is_ev)) e_chr[is_ev] <- sub("\\.[0-9]+$", "", e_chr[is_ev])
+    ext_ensg2sym <- stats::setNames(as.character(s_col[valid_m]), e_chr)
   }
 
   # Parse each sample's features & apply feature_type filter

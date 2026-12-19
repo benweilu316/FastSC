@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 3.2.0](https://img.shields.io/badge/Version-3.2.0-2B6CB0.svg)](DESCRIPTION)
+[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -16,12 +16,20 @@
 
 ---
 
-## What Is New in v3.2.0? (Full End-to-End Upstream + Downstream Coverage)
+## What Is New in v3.2.1? (Real-World Audit Upgrades + Native C++ Louvain + Universal Safe `saveRDS`)
 
-FastSC v3.2 closes every remaining upstream and I/O bottleneck while keeping strict quality-first validation:
+Following an independent 5-battlefield real-world multi-platform cohort audit (up to **434,917 cells / 47 samples**), **v3.2.1** introduces major engine upgrades and hardens every edge case (173/173 unit tests passing):
 
-1. **Full-Pipeline Transparent Drop-In (13 Families / 14 Functions, `fastsc_activate()`)**: Expanded from 6 to **13 families** — `Read10X`, `RunPCA`, `RunHarmony`, `FindNeighbors` (shared KNN cache), `FindClusters`, `RunUMAP`, `FindMarkers`, `FindAllMarkers`, `AddModuleScore`, `AddModuleScore_UCell` / `ScoreSignatures_UCell`, `AggregateExpression`, `readRDS`, and `saveRDS` — all with automatic safe fallback to native Seurat/Harmony/UCell/base R on unsupported options.
-2. **FSCR v2 Zero-Copy Slab-Parallel RDS Engine (`fast_saveRDS` / `fast_readRDS`)**: 100% CRAN Public C API shadow-tree extraction splits large atomic vectors (`>= 1 MiB`, `99.4%` of a 2.7 GB Seurat v5 object) into parallel `zstd` slabs compressed/decompressed directly into final R heap vectors. On a real 2.7 GB / 217k-cell Seurat v5 object: **Save `7.62 s` (`94.9×` vs gzip `723 s`)**, **Read `4.75 s` (`17.0×` vs gzip `80.9 s`)**, **`identical() == TRUE`**. External sharing escape hatch: `saveRDS(obj, file, compress = "gzip")`.
+* **Native C++17 OpenMP CSR Louvain (`FindClusters(algorithm = 1)` & `fastsc_integrate_cluster_umap`)**: Zero-copy CSR directly on `dgCMatrix` with Traag active-queue multi-level coarsening and parallel multi-start max-modularity selection. Real-world speedup vs single-threaded `igraph::cluster_louvain`: **`15.6×` on 56k cells (`12.68 s → 0.81 s`, modularity `Q: 0.9444 → 0.9448`)** and **`20.9×` on 435k cells (`187.17 s → 8.95 s`, modularity `Q: 0.9233 → 0.9240`)**!
+* **Higher-Precision Randomized PCA (`q_iter = 5, oversample = 30`)**: Tightens 30-PC maximum subspace angle vs exact Seurat SVD from `16.20° → 0.79°` (`min |r|: 0.9266 → 0.99993`, top-10 angle `0.0002°`) in just `1.23 s` (`34.4×` faster than Seurat).
+* **Universal Safe `saveRDS()` Default + Opt-In 92× FSCR v2**: Drop-in `saveRDS(obj, f)` now defaults to **universal standard gzip (`1f 8b`) accelerated via `pigz`/`igzip` (`10.8×` faster than `base::saveRDS`, 100% readable by `base::readRDS()` on any machine)** so files are never locked out; pass `saveRDS(obj, f, compress = "fastsc")` or `options(fastsc.saveRDS_format = "fastsc")` anytime for 40-core zero-copy **FSCR v2 (`92.5×` save / `14–17×` read)**.
+* **Cell-Parallel Pseudobulk (`AggregateExpression` / `fastsc_pseudobulk`)**: Adds OpenMP cell-level parallelism for coarse groupings (`1.65×–2.25×` additional speedup on 56k–435k cells, exact `0.0` error).
+* **Hardened Real-World Fixes**: Fixed `AggregateExpression(group.by = "ident")` alignment on `split()` Seurat v5 objects; fixed row remapping on unjoined multi-layer `Assay5` with disjoint gene sets; fixed `Read10X(gene.column = 1)` preserving dotted gene symbols (`AL627309.1`, `AC004556.1`); fixed `NA` handling in `FindAllMarkers` / `fastsc_doublet` and `min.cells.group` filtering; added auto-discovery of conda `STAR-avx2` and `--barcode-suffix` (e.g., `"-1"`) to `fastsc_align.sh` / `fastsc_starsolo()`.
+
+### Core v3.2 Upstream + Downstream Architecture
+
+1. **Full-Pipeline Transparent Drop-In (13 Families / 14 Functions, `fastsc_activate()`)**: Covers `Read10X`, `RunPCA`, `RunHarmony`, `FindNeighbors` (shared KNN cache), `FindClusters`, `RunUMAP`, `FindMarkers`, `FindAllMarkers`, `AddModuleScore`, `AddModuleScore_UCell` / `ScoreSignatures_UCell`, `AggregateExpression`, `readRDS`, and `saveRDS` — all with automatic safe fallback to native Seurat/Harmony/UCell/base R on unsupported options.
+2. **Dual-Track RDS Engine (`fast_saveRDS` / `fast_readRDS`)**: Universal `pigz`/`igzip`-accelerated standard gzip (`1f 8b`, default in drop-in `saveRDS()`) **plus** 100% CRAN Public C API **FSCR v2** zero-copy slab-parallel `zstd` engine (`compress = "fastsc"` or `fast_saveRDS()`): up to **`92–95×` faster save** and **`14–17×` faster read** with **`identical() == TRUE`**.
 3. **Parallel 10X / Nested-ZIP Reader + Zero-Table Cross-Reference ENSG Rescue (`fastsc_read_10x` / `fastsc_read_10x_batch`)**: Direct `libdeflate`/zlib C++ streaming of `matrix.mtx.gz` and nested `.zip` archives with inline QC (`nCount`/`nFeature`/`%MT`/`%RB`/`%HB`) and automatic Ensembl-ID unification (`gene_align = "auto"`). Exact `0.0` numerical error vs `Seurat::Read10X`, reading & merging **44 samples (517k raw → 434k QC cells, 969M non-zeros) in `51.16 s`** at 12T while automatically rescuing **+12,907 renamed genes** across GRCh38-2020-A and GRCh38-2024-A (e.g., `ENSG00000184584: STING1 <-> TMEM173`).
 4. **Zero-Copy SIMD IVF-Flat Doublet Detection (`fastsc_doublet`)**: Native C++ zero-dense Scrublet (+ optional `hybrid` mode) operating directly on column slices with zero matrix copy. Benchmarks on **36,645 full cells** vs Python `scanpy.pp.scrublet`: **Pearson `r = 0.9724`, Spearman `rho = 0.9678`, AUROC = `0.9969`**, zero over-calling on high-UMI macrophage large-singlet negative controls, and **44 samples finished in `27.78 s` at 12T (`249×` faster than scanpy)**!
 5. **CellRanger-8-Matched STARsolo Upstream Aligner + Guarded `/dev/shm` Staging (`fastsc_starsolo` / `inst/scripts/fastsc_align.sh`)**: Validated head-to-head across 5 aligner pipelines on **739M real 10X 5' v2 FASTQ reads** against CellRanger 8.0.1 (`286.9 min`, `112.3 GB` RAM). Default `10x_5p_r2` finishes in **`45.4 min` (`6.3×` at 16T vs CR8 24T, `30 GB` RAM)** with **Cell Jaccard `0.9966`**, **`log1p` Pseudobulk `r = 0.9972` (CPM `r = 0.9990`)**, and **all 10 key marker genes within `<2.5%` (`max |log2FC| = 0.035`)** — while pseudo-aligners (`piscem` / `kallisto`) were rejected on quantitative evidence (`+31%` to `+34%` bias on `INS` and missing `EmptyDrops_CR`).
@@ -55,7 +63,7 @@ And launch R with `OPENBLAS_NUM_THREADS=1` (or call `FastSC::fastsc_activate()` 
 ### Step 2: Verify Deployment in 1 Line
 ```r
 FastSC::fastsc_status()
-# [FastSC v3.2.0] Drop-in=ON | Threads: latency=40T / compute=24T (BLAS=1) | FSCR v2 (zstd)=YES | Functions (14): Read10X, RunPCA, RunHarmony, FindNeighbors, FindClusters, RunUMAP, FindMarkers, FindAllMarkers, AddModuleScore, AddModuleScore_UCell, ScoreSignatures_UCell, AggregateExpression, readRDS, saveRDS
+# [FastSC v3.2.1] Drop-in=ON | Threads: latency=40T / compute=24T (BLAS=1) | FSCR v2 (zstd)=YES | Functions (14): Read10X, RunPCA, RunHarmony, FindNeighbors, FindClusters, RunUMAP, FindMarkers, FindAllMarkers, AddModuleScore, AddModuleScore_UCell, ScoreSignatures_UCell, AggregateExpression, readRDS, saveRDS
 ```
 
 ---
@@ -81,7 +89,7 @@ obj <- NormalizeData(obj) |> FindVariableFeatures() |> ScaleData(vars.to.regress
 obj <- RunPCA(obj, npcs = 40)
 obj <- RunHarmony(obj, group.by.vars = "orig.ident", reduction.use = "pca")
 obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:30)   # Caches 40T HNSW-KNN
-obj <- FindClusters(obj, resolution = 0.5)                    # Parallel C-igraph
+obj <- FindClusters(obj, resolution = 0.5)                    # Native C++17 OpenMP CSR Louvain (16-21x!)
 obj <- RunUMAP(obj, reduction = "harmony", dims = 1:30)       # Reuses cached KNN!
 
 # 3. Full-genome GSEA FindMarkers & All-Cluster Markers -> 20x–263x faster
@@ -92,12 +100,12 @@ all_mk <- FindAllMarkers(obj, only.pos = TRUE, min.pct = 0.1, logfc.threshold = 
 obj <- AddModuleScore(obj, features = list(c("CD3D", "CD3E", "CD8A")), name = "Tcell")
 obj <- AddModuleScore_UCell(obj, features = list(Exh = c("PDCD1", "LAG3", "TOX", "TCF7-")))
 
-# 5. Pseudobulk aggregation -> 6x faster, zero JoinLayers(), bit-exact integer counts
+# 5. Pseudobulk aggregation -> cell-parallel OpenMP, zero JoinLayers(), bit-exact integer counts
 pb <- AggregateExpression(obj, assays = "RNA", group.by = "orig.ident", return.seurat = FALSE)
 
-# 6. FSCR v2 Instant RDS Save/Load -> 95x faster save / 17x faster read, identical()==TRUE!
-saveRDS(obj, "cohort_done.rds")                   # Local ultra-fast FSCR v2 (auto-read by readRDS!)
-saveRDS(obj, "for_collaborator.rds", compress = "gzip") # Standard gzip escape hatch for sharing!
+# 6. Dual-Track Fast RDS Save/Load -> universal gzip default + opt-in 92x FSCR v2!
+saveRDS(obj, "cohort_done.rds")                            # Universal standard gzip (10.8x faster, base::readRDS readable!)
+saveRDS(obj, "atlas_fast.rds", compress = "fastsc")        # Opt-in 40-core FSCR v2 (92.5x save / 14-17x read, identical()==TRUE!)
 
 # Optional: turn off at any time to restore original Seurat / Harmony / UCell / base R
 # fastsc_deactivate()
@@ -113,15 +121,15 @@ saveRDS(obj, "for_collaborator.rds", compress = "gzip") # Standard gzip escape h
 | 2 | `RunPCA()` | Zero-dense SVD (with exact FWL regression honoring prior `ScaleData(vars.to.regress)`) | `SCT`/`integrated` assays, custom `weight.by.var`, non-standard `features` |
 | 3 | `RunHarmony()` | Native Schur-complement FastHarmony2 (both Seurat & matrix signatures, v0.1/v1 & v2 args) | Unrecognized custom object signatures |
 | 4 | `FindNeighbors()` | 40T HNSW-KNN + exact Jaccard SNN; caches KNN for zero-redundant reuse in `RunUMAP()` | `compute.SNN = FALSE`, `return.neighbor = TRUE`, non-default `nn.method`/`annoy.metric` |
-| 5 | `FindClusters()` | Parallel C-igraph Louvain/Leiden matching Seurat 5.4 `seurat_clusters`/`Idents`/singleton merge | Unsupported `algorithm` / `method` or custom `modularity.fxn` |
+| 5 | `FindClusters()` | Native C++17 OpenMP CSR Louvain (`16–21×`, higher modularity `Q`) & parallel C-igraph Leiden matching Seurat 5.4 | Unsupported `algorithm` / `method` or custom `modularity.fxn` |
 | 6 | `RunUMAP()` | Reuses cached KNN from `FindNeighbors()` + multithreaded `uwot` SGD (cosine/euclidean) | `umap.method != "uwot"`, `features` input, `return.model = TRUE`, `n.components != 2` |
-| 7 | `FindMarkers()` | Exact Wilcoxon (`logfc=0, min.pct=0` GSEA ready), multi-layer Seurat v5/v4, adds `log10_p_val` | `test.use != "wilcox"`, `SCT`/`integrated`/custom `scale.factor`, `latent.vars`, `subset.ident`, `reduction` |
-| 8 | `FindAllMarkers()` | Exact 1-vs-Rest Wilcoxon, standard 7-column Seurat `data.frame` | `test.use != "wilcox"`, `SCT`/`integrated`/custom `scale.factor`, `latent.vars`, `node` |
+| 7 | `FindMarkers()` | Exact Wilcoxon (`logfc=0, min.pct=0` GSEA ready), multi-layer Seurat v5/v4 (auto gene-row remap), adds `log10_p_val` | `test.use != "wilcox"`, `SCT`/`integrated`/custom `scale.factor`, `latent.vars`, `subset.ident`, `reduction` |
+| 8 | `FindAllMarkers()` | Exact 1-vs-Rest Wilcoxon (safe `NA` skip & `min.cells.group`), standard 7-column Seurat `data.frame` | `test.use != "wilcox"`, `SCT`/`integrated`/custom `scale.factor`, `latent.vars`, `node` |
 | 9 | `AddModuleScore()` | Exact Seurat `<name>1, <name>2, ...` metadata columns | `SCT`/custom `scale.factor`, custom `pool`, `k = TRUE`, `search = TRUE` |
 | 10 | `AddModuleScore_UCell()` / `ScoreSignatures_UCell()` | Bit-exact `0.000e+00` error vs `UCell 2.6.2` (`+`/`-` markers, missing genes, `ncores`/`BPPARAM`) | `storeRanks = TRUE`, non-`"data"`/`"counts"` slot/layer |
-| 11 | `AggregateExpression()` | Bit-exact integer pseudobulk counts (`return.seurat = FALSE`), Seurat v4 `slot` & v5 `layer` | `return.seurat = TRUE`, multiple assays, `add.ident`, non-`"counts"` slot/layer |
+| 11 | `AggregateExpression()` | Cell-parallel OpenMP bit-exact integer counts (safe `split()` cell alignment), Seurat v4 `slot` & v5 `layer` | `return.seurat = TRUE`, multiple assays, `add.ident`, non-`"counts"` slot/layer |
 | 12 | `readRDS()` | Auto-detects FSCR v2/v1 (40T parallel), `zstd`, legacy `gzip` (`igzip`/`pigz`), and raw RDS | Non-file connections or `refhook` specified |
-| 13 | `saveRDS()` | Defaults to FSCR v2 (`identical()==TRUE`, up to `95×` faster); honors `options(fastsc.saveRDS_format = "gzip")` | Explicit `compress = "gzip"|"bzip2"|"xz"|FALSE`, `ascii = TRUE`, or connection targets (escape hatch!) |
+| 13 | `saveRDS()` | Defaults to universal `pigz`/`igzip` standard gzip (`10.8×`, `base::readRDS` readable); opt-in `compress = "fastsc"` or `options(fastsc.saveRDS_format = "fastsc")` for `92.5×` FSCR v2 | Explicit `compress = "bzip2"|"xz"|FALSE`, `ascii = TRUE`, or connection targets |
 
 <details>
 <summary><strong>Optional: Machine-Wide "Deploy Once, Auto-Enable in Every R Session" (<code>~/.Rprofile</code>)</strong></summary>

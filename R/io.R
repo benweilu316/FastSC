@@ -28,7 +28,7 @@ fast_saveRDS <- function(object,
                          file,
                          threads = fastsc_threads(track = "latency"),
                          level = 3L,
-                         format = c("fastsc", "zstd", "rds"),
+                         format = c("fastsc", "gzip", "zstd", "rds"),
                          slab_min_bytes = 1048576) {
   format <- match.arg(format)
   file <- path.expand(file)
@@ -40,6 +40,30 @@ fast_saveRDS <- function(object,
       n_threads      = as.integer(threads),
       slab_min_bytes = as.numeric(slab_min_bytes)
     )
+    return(invisible(file))
+  }
+  if (identical(format, "gzip")) {
+    if (!dir.exists(dirname(file))) {
+      stop("Output directory does not exist: ", dirname(file))
+    }
+    if (identical(.Platform$OS.type, "unix")) {
+      pigz_bin  <- unname(Sys.which("pigz"))
+      igzip_bin <- unname(Sys.which("igzip"))
+      comp_cmd <- if (nzchar(pigz_bin) && file.exists(pigz_bin)) {
+        sprintf("%s -c -p %d -1 > %s", shQuote(pigz_bin), max(1L, min(8L, as.integer(threads))), shQuote(file))
+      } else if (nzchar(igzip_bin) && file.exists(igzip_bin)) {
+        sprintf("%s -c -1 > %s", shQuote(igzip_bin), shQuote(file))
+      } else {
+        ""
+      }
+      if (nzchar(comp_cmd)) {
+        con <- pipe(comp_cmd, "wb")
+        on.exit(close(con), add = TRUE)
+        suppressWarnings(base::saveRDS(object, con, compress = FALSE))
+        return(invisible(file))
+      }
+    }
+    base::saveRDS(object, file, compress = "gzip")
     return(invisible(file))
   }
   if (identical(format, "rds")) {

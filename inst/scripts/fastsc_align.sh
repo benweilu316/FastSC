@@ -38,6 +38,7 @@ STRAND_OVERRIDE=""
 CLIP5P_OVERRIDE=""
 MIN_FREE_RAM_GB="64"
 SHM_TAG="star_ref"
+BARCODE_SUFFIX=""       # Optional suffix (e.g., "-1") appended to packaged barcodes.tsv.gz for CellRanger/VDJ parity
 
 usage() {
   cat <<'EOF'
@@ -57,6 +58,7 @@ Options:
   --strand <Forward|Reverse|Unstranded>  Override --soloStrand
   --clip5p <"N1 N2">    Override --clip5pNbases
   --min-free-ram <GB>   Minimum RAM headroom required before staging to /dev/shm (default: 64)
+  --barcode-suffix <s>  Optional suffix (e.g. "-1") appended to filtered_feature_bc_matrix/barcodes.tsv.gz
 EOF
   exit 1
 }
@@ -80,8 +82,9 @@ while [[ $# -gt 0 ]]; do
     --decomp)       DECOMP_CMD="$2"; shift 2 ;;
     --strand)       STRAND_OVERRIDE="$2"; shift 2 ;;
     --clip5p)       CLIP5P_OVERRIDE="$2"; shift 2 ;;
-    --min-free-ram) MIN_FREE_RAM_GB="$2"; shift 2 ;;
-    -h|--help)      usage ;;
+    --min-free-ram)   MIN_FREE_RAM_GB="$2"; shift 2 ;;
+    --barcode-suffix) BARCODE_SUFFIX="$2"; shift 2 ;;
+    -h|--help)        usage ;;
     *)              echo "[FastSC-Align ERROR] Unknown option: $1" >&2; usage ;;
   esac
 done
@@ -93,19 +96,38 @@ done
 [[ "$SAMPLE_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "[FastSC-Align ERROR] Invalid --id (allowed: A-Za-z0-9._-): $SAMPLE_ID" >&2; exit 1; }
 [[ "$SHM_TAG" =~ ^[A-Za-z0-9._-]+$ ]]   || { echo "[FastSC-Align ERROR] Invalid --shm-tag (allowed: A-Za-z0-9._-): $SHM_TAG" >&2; exit 1; }
 
-# 1. Detect optimal STAR binary (prefer FASTSC_STAR_BIN / STAR-avx2 >= 2.7.11 on PATH)
+# 1. Detect optimal STAR binary (FASTSC_STAR_BIN -> PATH -> sibling conda envs)
 if [ -z "$STAR_BIN" ]; then
-  for cand in \
-    "${FASTSC_STAR_BIN:-}" \
-    "$(command -v STAR-avx2 2>/dev/null || true)" \
-    "$(command -v STAR 2>/dev/null || true)"; do
+  STAR_CANDS=(
+    "${FASTSC_STAR_BIN:-}"
+    "$(command -v STAR-avx2 2>/dev/null || true)"
+    "$(command -v STAR 2>/dev/null || true)"
+  )
+  # Auto-probe sibling conda environments (e.g., fastsc_align) when STAR is not in active env PATH
+  CONDA_ROOT=""
+  if [ -n "${CONDA_PREFIX:-}" ]; then
+    case "$CONDA_PREFIX" in
+      */envs/*) CONDA_ROOT="${CONDA_PREFIX%/envs/*}" ;;
+      *)        CONDA_ROOT="$CONDA_PREFIX" ;;
+    esac
+  elif command -v conda >/dev/null 2>&1; then
+    CONDA_ROOT="$(conda info --base 2>/dev/null || true)"
+  fi
+  for root in "$CONDA_ROOT" "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/mambaforge"; do
+    [ -n "$root" ] && [ -d "$root/envs" ] || continue
+    for sub in "$root/envs/fastsc_align/bin/STAR-avx2" "$root/envs/fastsc_align/bin/STAR" \
+               "$root/envs"/*/bin/STAR-avx2 "$root/envs"/*/bin/STAR; do
+      [ -x "$sub" ] && STAR_CANDS+=("$sub")
+    done
+  done
+  for cand in "${STAR_CANDS[@]}"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       STAR_BIN="$cand"
       break
     fi
   done
 fi
-[ -x "$STAR_BIN" ] || { echo "[FastSC-Align ERROR] STAR binary not found on PATH (pass --star-bin or set FASTSC_STAR_BIN)." >&2; exit 1; }
+[ -x "$STAR_BIN" ] || { echo "[FastSC-Align ERROR] STAR binary not found on PATH or conda envs (pass --star-bin or set FASTSC_STAR_BIN)." >&2; exit 1; }
 
 # 2. Detect fastest streaming FASTQ reader (handles plain .fastq/.fq and .gz cleanly)
 FIRST_R1="${R1_FILES%%,*}"
@@ -287,7 +309,12 @@ if [ -d "$SOLO_FILT" ]; then
   else
     GZ_CMD="gzip -c -1"
   fi
-  $GZ_CMD "${SOLO_FILT}/barcodes.tsv" > "${CR_OUT}/barcodes.tsv.gz"
+  if [ -n "$BARCODE_SUFFIX" ]; then
+    awk -v sfx="$BARCODE_SUFFIX" '{ if (length($0) > 0 && substr($0, length($0)-length(sfx)+1) != sfx) print $0 sfx; else print $0 }' \
+      "${SOLO_FILT}/barcodes.tsv" | $GZ_CMD > "${CR_OUT}/barcodes.tsv.gz"
+  else
+    $GZ_CMD "${SOLO_FILT}/barcodes.tsv" > "${CR_OUT}/barcodes.tsv.gz"
+  fi
   $GZ_CMD "${SOLO_FILT}/features.tsv" > "${CR_OUT}/features.tsv.gz"
   $GZ_CMD "${SOLO_FILT}/matrix.mtx"   > "${CR_OUT}/matrix.mtx.gz"
 fi

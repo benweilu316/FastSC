@@ -14,7 +14,7 @@ fastsc_norm_hvg_pca(
   scale_after_regress = TRUE,
   n_hvg = 2000L,
   npcs = 50L,
-  q_iter = 3L,
+  q_iter = 5L,
   reduction_name = "pca",
   threads = NULL,
   seed = 42L
@@ -48,7 +48,7 @@ post-regression residuals to unit variance (matching \code{Seurat::ScaleData}).}
 
 \item{npcs}{Number of principal components to compute (default \code{50L}).}
 
-\item{q_iter}{Number of randomized SVD power iterations (default \code{3L}).}
+\item{q_iter}{Number of randomized SVD power iterations (default \code{5L}).}
 
 \item{reduction_name}{Reduction name when returning a \code{DimReduc} (default \code{"pca"}).}
 

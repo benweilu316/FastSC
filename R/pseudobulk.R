@@ -31,7 +31,11 @@ fastsc_pseudobulk <- function(obj,
 
   if (!is.null(group_vec)) {
     if (length(group_vec) != N) stop("group_vec length must equal cell count N.")
-    g_raw <- as.character(group_vec)
+    if (!is.null(names(group_vec)) && !is.null(cells) && all(cells %in% names(group_vec))) {
+      g_raw <- as.character(group_vec[cells])
+    } else {
+      g_raw <- as.character(group_vec)
+    }
   } else {
     md <- .fastsc_get_metadata(obj, cells = cells)
     if (is.null(md)) stop("Provide group_vec for raw matrix inputs.")

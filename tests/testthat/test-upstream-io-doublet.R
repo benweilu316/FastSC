@@ -374,16 +374,17 @@ test_that("fast_saveRDS / fast_readRDS (FSCR v2 zero-copy slabs + legacy gzip) p
   on.exit(fastsc_deactivate(verbose = FALSE), add = TRUE)
   uenv <- new.env(parent = globalenv())
   uenv$obj <- obj
-  uenv$f_drop <- file.path(tmp, "drop_fscr.rds")
+  uenv$f_drop <- file.path(tmp, "drop_default_gzip.rds")
   uenv$f_gz <- f_gz
-  uenv$f_escape <- file.path(tmp, "drop_escape.rds")
+  uenv$f_fscr <- file.path(tmp, "drop_optin_fscr.rds")
   evalq(saveRDS(obj, f_drop), envir = uenv)
-  expect_equal(rawToChar(readBin(uenv$f_drop, "raw", n = 4L)), "FSCR")
+  expect_equal(readBin(uenv$f_drop, "raw", n = 2L), as.raw(c(0x1f, 0x8b)))
+  expect_true(identical(obj, base::readRDS(uenv$f_drop)))
   expect_true(identical(obj, evalq(readRDS(f_drop), envir = uenv)))
   expect_true(identical(obj, evalq(readRDS(f_gz), envir = uenv)))
-  evalq(saveRDS(obj, f_escape, compress = "gzip"), envir = uenv)
-  expect_equal(readBin(uenv$f_escape, "raw", n = 2L), as.raw(c(0x1f, 0x8b)))
-  expect_true(identical(obj, base::readRDS(uenv$f_escape)))
+  evalq(saveRDS(obj, f_fscr, compress = "fastsc"), envir = uenv)
+  expect_equal(rawToChar(readBin(uenv$f_fscr, "raw", n = 4L)), "FSCR")
+  expect_true(identical(obj, evalq(readRDS(f_fscr), envir = uenv)))
   fastsc_deactivate(verbose = FALSE)
 
   # 5. Corrupt FSCR file errors cleanly (never crashes)
