@@ -181,7 +181,8 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
                       double eps_cluster = 1e-4,
                       double eps_harmony = 1e-4,
                       int n_threads = 24,
-                      int seed = 42) {
+                      int seed = 42,
+                      bool show_progress = false) {
   int64_t N = Z_in.nrow();
   int D = Z_in.ncol();
   int M = batch_mat.ncol();
@@ -456,12 +457,14 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
   std::vector<double> obj_history;
   double prev_harmony_obj = 1e300;
   int iter_done = 0;
+  FastSCProgress prog("Harmony", max_iter_harmony, show_progress, false, "iter", 150, N >= 5000);
 
   // ==========================================================================
   // Main Harmony EM Loop
   // ==========================================================================
   for (int h_it = 0; h_it < max_iter_harmony; ++h_it) {
     iter_done = h_it + 1;
+    Rcpp::checkUserInterrupt();
 
     // ------------------------------------------------------------------------
     // E-step: Block-wise Diversity-Penalized Soft Clustering (L1-resident AVX-512)
@@ -872,6 +875,9 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         for (int c = 0; c < D; ++c) zn[c] = zc[c] * inv;
       }
     }
+    char det[64];
+    std::snprintf(det, sizeof(det), "iter %d/%d", h_it + 1, max_iter_harmony);
+    prog.set(h_it + 1, det, false);
   } // end Harmony outer loop
 
   // Copy back to column-major R NumericMatrix
@@ -888,6 +894,12 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
   }
 
   save_and_set_blas_threads(prev_blas);
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells x %d dims (%d iters)",
+                  static_cast<long long>(N), D, iter_done);
+    prog.finish(sum_buf);
+  }
 
   return List::create(
     _["embeddings"]  = Z_out,

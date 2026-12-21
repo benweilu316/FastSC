@@ -29,6 +29,7 @@
 #'   matrix (`N x M`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed for control-gene sampling in `method = "seurat"`.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return Numeric matrix (`N x M`, cells x signatures) or updated `Seurat` object
 #'   when `add_to_meta = TRUE`.
 #' @export
@@ -42,7 +43,8 @@ fastsc_score_genes <- function(obj,
                                ctrl = 100L,
                                add_to_meta = FALSE,
                                threads = NULL,
-                               seed = 42L) {
+                               seed = 42L,
+                               progress = NULL) {
   method <- match.arg(method)
   if (!is.list(features) || length(features) < 1L) {
     stop("features must be a non-empty list of gene character vectors.")
@@ -85,7 +87,8 @@ fastsc_score_genes <- function(obj,
       neg_n_missing  = neg_miss,
       max_rank       = as.integer(max_rank),
       w_neg          = as.numeric(w_neg),
-      n_threads      = th
+      n_threads      = th,
+      show_progress  = .fastsc_use_progress(progress)
     )
   } else {
     # Exact Seurat AddModuleScore: bin genes by average log1p expression, sample ctrl per bin
@@ -137,7 +140,8 @@ fastsc_score_genes <- function(obj,
       weights      = as.numeric(w_all),
       n_modules    = as.integer(M),
       scale_factor = 1e4,
-      n_threads    = th
+      n_threads    = th,
+      show_progress = .fastsc_use_progress(progress)
     )
   }
 

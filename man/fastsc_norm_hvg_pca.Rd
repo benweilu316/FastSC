@@ -17,7 +17,8 @@ fastsc_norm_hvg_pca(
   q_iter = 5L,
   reduction_name = "pca",
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -55,6 +56,8 @@ post-regression residuals to unit variance (matching \code{Seurat::ScaleData}).}
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed for reproducible randomized SVD.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 A list containing \code{embeddings}, \code{loadings}, \code{stdev}, \code{leverage_score},

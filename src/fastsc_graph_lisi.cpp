@@ -13,7 +13,8 @@ using namespace fastsc;
 // [[Rcpp::export]]
 List fast_snn_from_knn_cpp(const IntegerMatrix& knn_idx,
                            double prune_snn = 1.0 / 15.0,
-                           int n_threads = 24) {
+                           int n_threads = 24,
+                           bool show_progress = false) {
   int N = knn_idx.nrow();
   int K = knn_idx.ncol();
   if (N <= 0 || K <= 0) stop("Empty knn_idx");
@@ -49,6 +50,7 @@ List fast_snn_from_knn_cpp(const IntegerMatrix& knn_idx,
 
   std::vector<std::vector<int>>    t_from(T), t_to(T);
   std::vector<std::vector<double>> t_wt(T);
+  FastSCProgress prog("SNN", N, show_progress, false, "cells", 150, N >= 10000);
 
 #ifdef _OPENMP
   #pragma omp parallel num_threads(T)
@@ -67,6 +69,7 @@ List fast_snn_from_knn_cpp(const IntegerMatrix& knn_idx,
     std::vector<int> cnt(N, 0);
     std::vector<int> touched;
     touched.reserve(1024);
+    int local_done = 0;
 
 #ifdef _OPENMP
     #pragma omp for schedule(dynamic, 256)
@@ -99,11 +102,21 @@ List fast_snn_from_knn_cpp(const IntegerMatrix& knn_idx,
           vw.push_back(jacc);
         }
       }
+      if (++local_done >= 512) {
+        prog.add(local_done);
+        local_done = 0;
+      }
     }
+    if (local_done > 0) prog.add(local_done);
   }
 
   size_t total_edges = 0;
   for (int t = 0; t < T; ++t) total_edges += t_from[t].size();
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d cells, %zu edges", N, total_edges);
+    prog.finish(sum_buf);
+  }
 
   IntegerVector out_from(total_edges), out_to(total_edges);
   NumericVector out_wt(total_edges);
@@ -541,7 +554,8 @@ List fast_louvain_cpp(const S4& snn_mat,
                       int n_iter = 10,
                       int seed = 0,
                       bool group_singletons = true,
-                      int n_threads = 24) {
+                      int n_threads = 24,
+                      bool show_progress = false) {
   IntegerVector dims = snn_mat.slot("Dim");
   int N = dims[0];
   if (dims[1] != N) stop("snn_mat must be a square dgCMatrix");
@@ -609,6 +623,7 @@ List fast_louvain_cpp(const S4& snn_mat,
   int total_runs = R_cnt * n_start;
   int T = std::min(effective_threads(n_threads), total_runs);
   std::vector<LouvainResult> all_runs(total_runs);
+  FastSCProgress prog("Louvain", total_runs, show_progress, false, "runs", 150, N >= 10000);
 
 #ifdef _OPENMP
   #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
@@ -622,6 +637,12 @@ List fast_louvain_cpp(const S4& snn_mat,
       N, adj_ptr, adj_to, adj_wt, deg0, m2,
       resolutions[r_idx], n_iter, sv, group_singletons
     );
+    prog.add(1);
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d cells x %d res (%d starts)", N, R_cnt, n_start);
+    prog.finish(sum_buf);
   }
 
   List cl_list(R_cnt);

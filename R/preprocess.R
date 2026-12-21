@@ -29,6 +29,7 @@
 #' @param reduction_name Reduction name when returning a `DimReduc` (default `"pca"`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed for reproducible randomized SVD.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return A list containing `embeddings`, `loadings`, `stdev`, `leverage_score`,
 #'   `hvg`, `hvg_score`, `cell_umi`, `theta`, `timings`, and (when `SeuratObject`
 #'   is installed) `dimreduc`.
@@ -45,7 +46,8 @@ fastsc_norm_hvg_pca <- function(obj,
                                 q_iter = 5L,
                                 reduction_name = "pca",
                                 threads = NULL,
-                                seed = 42L) {
+                                seed = 42L,
+                                progress = NULL) {
   mode <- match.arg(mode)
   theta_mode <- match.arg(theta_mode)
   t_all <- proc.time()[3]
@@ -125,7 +127,8 @@ fastsc_norm_hvg_pca <- function(obj,
       scale_after_regress = isTRUE(scale_after_regress),
       scale_factor = 1e4, clip_val = 10.0,
       npcs = npcs, oversample = 30L, q_iter = as.integer(q_iter),
-      n_threads = th_cmp, seed = as.integer(seed)
+      n_threads = th_cmp, seed = as.integer(seed),
+      show_progress = .fastsc_use_progress(progress)
     )
     t_pca <- proc.time()[3] - t0
     reg_theta <- NULL
@@ -172,7 +175,8 @@ fastsc_norm_hvg_pca <- function(obj,
       scale_after_regress = isTRUE(scale_after_regress),
       scale_factor = 1e4, clip_val = clip_val,
       npcs = npcs, oversample = 30L, q_iter = as.integer(q_iter),
-      n_threads = th_cmp, seed = as.integer(seed)
+      n_threads = th_cmp, seed = as.integer(seed),
+      show_progress = .fastsc_use_progress(progress)
     )
     t_pca <- proc.time()[3] - t0
   }

@@ -13,64 +13,92 @@ fast_ivf_knn_cpp <- function(Z_all, n_query, k, n_centroids = 0L, n_probe = 0L, 
     .Call(`_FastSC_fast_ivf_knn_cpp`, Z_all, n_query, k, n_centroids, n_probe, n_threads, seed)
 }
 
-fast_module_score_cpp <- function(counts_list, cell_umi, gene_idx1, mod_idx1, weights, n_modules, scale_factor = 10000.0, n_threads = 24L) {
-    .Call(`_FastSC_fast_module_score_cpp`, counts_list, cell_umi, gene_idx1, mod_idx1, weights, n_modules, scale_factor, n_threads)
+fast_module_score_cpp <- function(counts_list, cell_umi, gene_idx1, mod_idx1, weights, n_modules, scale_factor = 10000.0, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_module_score_cpp`, counts_list, cell_umi, gene_idx1, mod_idx1, weights, n_modules, scale_factor, n_threads, show_progress)
 }
 
-fast_ucell_cpp <- function(counts_list, pos_gene_lists, neg_gene_lists, pos_n_missing, neg_n_missing, max_rank = 1500L, w_neg = 1.0, n_threads = 24L) {
-    .Call(`_FastSC_fast_ucell_cpp`, counts_list, pos_gene_lists, neg_gene_lists, pos_n_missing, neg_n_missing, max_rank, w_neg, n_threads)
+fast_ucell_cpp <- function(counts_list, pos_gene_lists, neg_gene_lists, pos_n_missing, neg_n_missing, max_rank = 1500L, w_neg = 1.0, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_ucell_cpp`, counts_list, pos_gene_lists, neg_gene_lists, pos_n_missing, neg_n_missing, max_rank, w_neg, n_threads, show_progress)
 }
 
-fast_pseudobulk_cpp <- function(counts_list, group_id1, n_groups, cell_umi, scale_factor = 10000.0, n_threads = 24L) {
-    .Call(`_FastSC_fast_pseudobulk_cpp`, counts_list, group_id1, n_groups, cell_umi, scale_factor, n_threads)
+fast_pseudobulk_cpp <- function(counts_list, group_id1, n_groups, cell_umi, scale_factor = 10000.0, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_pseudobulk_cpp`, counts_list, group_id1, n_groups, cell_umi, scale_factor, n_threads, show_progress)
 }
 
-fast_gene_cor_cpp <- function(counts_list, target_mat, cell_umi, method = 0L, scale_factor = 10000.0, min_cells_gene = 10L, n_threads = 24L) {
-    .Call(`_FastSC_fast_gene_cor_cpp`, counts_list, target_mat, cell_umi, method, scale_factor, min_cells_gene, n_threads)
+fast_gene_cor_cpp <- function(counts_list, target_mat, cell_umi, method = 0L, scale_factor = 10000.0, min_cells_gene = 10L, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_gene_cor_cpp`, counts_list, target_mat, cell_umi, method, scale_factor, min_cells_gene, n_threads, show_progress)
 }
 
-fast_snn_from_knn_cpp <- function(knn_idx, prune_snn = 1.0 / 15.0, n_threads = 24L) {
-    .Call(`_FastSC_fast_snn_from_knn_cpp`, knn_idx, prune_snn, n_threads)
+fast_snn_from_knn_cpp <- function(knn_idx, prune_snn = 1.0 / 15.0, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_snn_from_knn_cpp`, knn_idx, prune_snn, n_threads, show_progress)
 }
 
 fast_lisi_cpp <- function(knn_idx, knn_dist, label_id1, n_labels, perplexity = 30.0, n_threads = 24L) {
     .Call(`_FastSC_fast_lisi_cpp`, knn_idx, knn_dist, label_id1, n_labels, perplexity, n_threads)
 }
 
-fast_louvain_cpp <- function(snn_mat, resolutions, n_start = 4L, n_iter = 10L, seed = 0L, group_singletons = TRUE, n_threads = 24L) {
-    .Call(`_FastSC_fast_louvain_cpp`, snn_mat, resolutions, n_start, n_iter, seed, group_singletons, n_threads)
+fast_louvain_cpp <- function(snn_mat, resolutions, n_start = 4L, n_iter = 10L, seed = 0L, group_singletons = TRUE, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_louvain_cpp`, snn_mat, resolutions, n_start, n_iter, seed, group_singletons, n_threads, show_progress)
 }
 
-fast_harmony_cpp <- function(Z_in, batch_mat, n_levels, theta_vec, nclust = 100L, sigma = 0.1, alpha = 0.2, lambda_fixed = -1.0, lambda_min = 1e-4, tau = 0.0, block_size = 0.05, batch_prop_cutoff = 1e-5, max_iter_harmony = 10L, max_iter_cluster = 20L, eps_cluster = 1e-4, eps_harmony = 1e-4, n_threads = 24L, seed = 42L) {
-    .Call(`_FastSC_fast_harmony_cpp`, Z_in, batch_mat, n_levels, theta_vec, nclust, sigma, alpha, lambda_fixed, lambda_min, tau, block_size, batch_prop_cutoff, max_iter_harmony, max_iter_cluster, eps_cluster, eps_harmony, n_threads, seed)
+fast_harmony_cpp <- function(Z_in, batch_mat, n_levels, theta_vec, nclust = 100L, sigma = 0.1, alpha = 0.2, lambda_fixed = -1.0, lambda_min = 1e-4, tau = 0.0, block_size = 0.05, batch_prop_cutoff = 1e-5, max_iter_harmony = 10L, max_iter_cluster = 20L, eps_cluster = 1e-4, eps_harmony = 1e-4, n_threads = 24L, seed = 42L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_harmony_cpp`, Z_in, batch_mat, n_levels, theta_vec, nclust, sigma, alpha, lambda_fixed, lambda_min, tau, block_size, batch_prop_cutoff, max_iter_harmony, max_iter_cluster, eps_cluster, eps_harmony, n_threads, seed, show_progress)
 }
 
 fast_read_10x_headers_cpp <- function(paths, is_zip, n_threads = 24L) {
     .Call(`_FastSC_fast_read_10x_headers_cpp`, paths, is_zip, n_threads)
 }
 
-fast_read_10x_matrices_cpp <- function(paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample = TRUE, sep = "_", min_genes = 0L, min_counts = 0.0, max_pct_mt = 100.0, mt_mask = as.logical( c()), rb_mask = as.logical( c()), hb_mask = as.logical( c()), max_nnz_per_chunk = 2000000000.0, n_threads = 24L) {
-    .Call(`_FastSC_fast_read_10x_matrices_cpp`, paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample, sep, min_genes, min_counts, max_pct_mt, mt_mask, rb_mask, hb_mask, max_nnz_per_chunk, n_threads)
+fast_read_10x_matrices_cpp <- function(paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample = TRUE, sep = "_", min_genes = 0L, min_counts = 0.0, max_pct_mt = 100.0, mt_mask = as.logical( c()), rb_mask = as.logical( c()), hb_mask = as.logical( c()), max_nnz_per_chunk = 2000000000.0, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_read_10x_matrices_cpp`, paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample, sep, min_genes, min_counts, max_pct_mt, mt_mask, rb_mask, hb_mask, max_nnz_per_chunk, n_threads, show_progress)
 }
 
 fast_fscr_has_zstd_cpp <- function() {
     .Call(`_FastSC_fast_fscr_has_zstd_cpp`)
 }
 
-fast_save_fscr_cpp <- function(obj, file, level = 3L, n_threads = 24L, slab_min_bytes = 1048576.0) {
-    .Call(`_FastSC_fast_save_fscr_cpp`, obj, file, level, n_threads, slab_min_bytes)
+fast_path_hash_cpp <- function(path) {
+    .Call(`_FastSC_fast_path_hash_cpp`, path)
 }
 
-fast_read_fscr_cpp <- function(file, n_threads = 24L) {
-    .Call(`_FastSC_fast_read_fscr_cpp`, file, n_threads)
+fast_fscr_write_meta_cpp <- function(fscr_file, src_file) {
+    .Call(`_FastSC_fast_fscr_write_meta_cpp`, fscr_file, src_file)
 }
 
-fast_wilcox_multilayer_cpp <- function(counts_list, group_id1, n_groups, cell_umi, scale_factor = 10000.0, pseudocount = 1.0, seurat_v5_fc = TRUE, min_cells_gene = 10L, n_threads = 24L) {
-    .Call(`_FastSC_fast_wilcox_multilayer_cpp`, counts_list, group_id1, n_groups, cell_umi, scale_factor, pseudocount, seurat_v5_fc, min_cells_gene, n_threads)
+fast_fscr_verify_meta_cpp <- function(fscr_file, src_file) {
+    .Call(`_FastSC_fast_fscr_verify_meta_cpp`, fscr_file, src_file)
 }
 
-fast_wilcox_2grp_cpp <- function(counts_list, grp_flag, cell_umi, scale_factor = 10000.0, pseudocount = 1.0, seurat_v5_fc = TRUE, min_cells_gene = 1L, continuity_correct = FALSE, n_threads = 24L) {
-    .Call(`_FastSC_fast_wilcox_2grp_cpp`, counts_list, grp_flag, cell_umi, scale_factor, pseudocount, seurat_v5_fc, min_cells_gene, continuity_correct, n_threads)
+fast_save_fscr_cpp <- function(obj, file, level = 3L, n_threads = 24L, slab_min_bytes = 1048576.0, meta_src_file = "", show_progress = FALSE, prog_label = "saveRDS(FSCR)") {
+    .Call(`_FastSC_fast_save_fscr_cpp`, obj, file, level, n_threads, slab_min_bytes, meta_src_file, show_progress, prog_label)
+}
+
+fast_read_fscr_cpp <- function(file, n_threads = 24L, show_progress = FALSE, prog_label = "readRDS(FSCR)") {
+    .Call(`_FastSC_fast_read_fscr_cpp`, file, n_threads, show_progress, prog_label)
+}
+
+fast_read_pipe_rds_cpp <- function(bin_path, args, src_file, show_progress = FALSE, prog_label = "readRDS") {
+    .Call(`_FastSC_fast_read_pipe_rds_cpp`, bin_path, args, src_file, show_progress, prog_label)
+}
+
+fast_write_pipe_rds_cpp <- function(obj, bin_path, args, out_file, show_progress = FALSE, prog_label = "saveRDS") {
+    .Call(`_FastSC_fast_write_pipe_rds_cpp`, obj, bin_path, args, out_file, show_progress, prog_label)
+}
+
+fast_fs_avail_bytes_cpp <- function(dir_path) {
+    .Call(`_FastSC_fast_fs_avail_bytes_cpp`, dir_path)
+}
+
+fast_save_gzip_parallel_cpp <- function(obj, file, level = 3L, n_threads = 24L, slab_min_bytes = 1048576.0, show_progress = FALSE, prog_label = "saveRDS(gzip)") {
+    .Call(`_FastSC_fast_save_gzip_parallel_cpp`, obj, file, level, n_threads, slab_min_bytes, show_progress, prog_label)
+}
+
+fast_wilcox_multilayer_cpp <- function(counts_list, group_id1, n_groups, cell_umi, scale_factor = 10000.0, pseudocount = 1.0, seurat_v5_fc = TRUE, min_cells_gene = 10L, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_wilcox_multilayer_cpp`, counts_list, group_id1, n_groups, cell_umi, scale_factor, pseudocount, seurat_v5_fc, min_cells_gene, n_threads, show_progress)
+}
+
+fast_wilcox_2grp_cpp <- function(counts_list, grp_flag, cell_umi, scale_factor = 10000.0, pseudocount = 1.0, seurat_v5_fc = TRUE, min_cells_gene = 1L, continuity_correct = FALSE, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_wilcox_2grp_cpp`, counts_list, grp_flag, cell_umi, scale_factor, pseudocount, seurat_v5_fc, min_cells_gene, continuity_correct, n_threads, show_progress)
 }
 
 fast_multilayer_stats_cpp <- function(counts_list, scale_factor = 10000.0, n_threads = 24L) {
@@ -85,7 +113,7 @@ fast_multilayer_sct_resvar_cpp <- function(counts_list, cell_umi, gene_umi, thet
     .Call(`_FastSC_fast_multilayer_sct_resvar_cpp`, counts_list, cell_umi, gene_umi, theta, clip_val, n_threads)
 }
 
-fast_zero_dense_pca_cpp <- function(counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat = matrix(0, 0), scale_after_regress = TRUE, scale_factor = 10000.0, clip_val = 10.0, npcs = 50L, oversample = 20L, q_iter = 3L, n_threads = 24L, seed = 42L) {
-    .Call(`_FastSC_fast_zero_dense_pca_cpp`, counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat, scale_after_regress, scale_factor, clip_val, npcs, oversample, q_iter, n_threads, seed)
+fast_zero_dense_pca_cpp <- function(counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat = matrix(0, 0), scale_after_regress = TRUE, scale_factor = 10000.0, clip_val = 10.0, npcs = 50L, oversample = 20L, q_iter = 3L, n_threads = 24L, seed = 42L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_zero_dense_pca_cpp`, counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat, scale_after_regress, scale_factor, clip_val, npcs, oversample, q_iter, n_threads, seed, show_progress)
 }
 

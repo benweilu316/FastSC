@@ -11,7 +11,8 @@ fastsc_pseudobulk(
   assay = "RNA",
   sep = "__",
   min_cells = 1L,
-  threads = NULL
+  threads = NULL,
+  progress = NULL
 )
 }
 \arguments{
@@ -29,6 +30,8 @@ fastsc_pseudobulk(
 \item{min_cells}{Minimum cells required to retain a pseudobulk profile (default \code{1L}).}
 
 \item{threads}{Optional OpenMP thread count.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 A list with \code{counts} (\verb{G x M} matrix), \code{mean_lognorm} (\verb{G x M}),

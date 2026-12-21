@@ -986,7 +986,8 @@ List fast_read_10x_matrices_cpp(const CharacterVector& paths,
                                 const LogicalVector& rb_mask = LogicalVector::create(),
                                 const LogicalVector& hb_mask = LogicalVector::create(),
                                 double max_nnz_per_chunk = 2000000000.0,
-                                int n_threads = 24) {
+                                int n_threads = 24,
+                                bool show_progress = false) {
   int M = paths.size();
   if (M <= 0) stop("paths is empty");
   if (sample_ids.size() != M || is_zip.size() != M || row_map_list.size() != M) {
@@ -1032,6 +1033,7 @@ List fast_read_10x_matrices_cpp(const CharacterVector& paths,
   std::vector<std::string> errors(M);
 
   int T_tot = effective_threads(n_threads);
+  FastSCProgress prog("Read10X", M, show_progress, false, "samples", 150, M >= 3);
   if (M == 1) {
     // Single-sample mode: dedicate ALL threads to intra-file zero-scatter parallel parsing!
     std::string err;
@@ -1041,6 +1043,7 @@ List fast_read_10x_matrices_cpp(const CharacterVector& paths,
                           T_tot, parsed[0], err)) {
       errors[0] = err;
     }
+    prog.add(1);
   } else {
     // Multi-sample LPT mode: launch ALL largest samples simultaneously at t=0 so
     // single-stream gzip/libdeflate decompressions run fully in parallel!
@@ -1057,7 +1060,13 @@ List fast_read_10x_matrices_cpp(const CharacterVector& paths,
                             1, parsed[m], err)) {
         errors[m] = err;
       }
+      prog.add(1);
     }
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d sample(s) parsed", M);
+    prog.finish(sum_buf);
   }
 
   for (int m = 0; m < M; ++m) {

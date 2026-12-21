@@ -2,28 +2,56 @@
 % Please edit documentation in R/io.R
 \name{fast_readRDS}
 \alias{fast_readRDS}
-\title{Auto-Detecting Ultra-Fast RDS Reader (FSCR v2/v1, Legacy Gzip via igzip/pigz, Zstd & Raw)}
+\title{Auto-Detecting Ultra-Fast RDS Reader (3-Tier Verified Cache, Concurrent FSCR v2 & Streaming Gzip)}
 \usage{
-fast_readRDS(file, threads = fastsc_threads(track = "latency"))
+fast_readRDS(
+  file,
+  threads = fastsc_threads(track = "latency"),
+  cache = getOption("fastsc.read_cache", "auto"),
+  cache_dir = getOption("fastsc.cache_dir", NULL),
+  cache_min_bytes = 52428800,
+  progress = NULL
+)
 }
 \arguments{
 \item{file}{Input \code{.rds} (or \code{.fscr}) file path.}
 
-\item{threads}{Integer number of decompression threads for \code{"FSCR"} files.}
+\item{threads}{Integer number of decompression threads for FSCR files.}
+
+\item{cache}{Sidecar cache policy: \code{"auto"} (default; hit verified L1/L2/L3
+sidecar if present), \code{"build"} (hit if present, else build automatically
+for files \verb{>= cache_min_bytes}), or \code{"never"} / \code{FALSE}. Configurable
+globally via \code{options(fastsc.read_cache = "auto" | "build" | "never")}.}
+
+\item{cache_dir}{Optional L2 fallback cache directory when the source folder
+is read-only (default \code{getOption("fastsc.cache_dir", "~/.cache/FastSC")}).}
+
+\item{cache_min_bytes}{Minimum source \code{.rds} size in bytes before \code{"build"}
+mode creates a sidecar cache (default \code{50 * 1024^2}, 50 MiB).}
+
+\item{progress}{Logical or \code{NULL} (defaults to \code{getOption("fastsc.progress", interactive())})
+controlling live console progress output.}
 }
 \value{
 The exact deserialized R object.
 }
 \description{
-Inspects the 4-byte file header to select the fastest exact reader:
+Selects the fastest mathematically exact reader while preserving 100\%
+portability of standard \code{.rds} files:
 \enumerate{
-\item \code{"FSCR"} (\verb{46 53 43 52}): Native C++17 \strong{FSCR v2} (40-core direct-to-R-heap
-parallel decompression + zero intermediate slab buffer + parallel page
-faulting) and full backwards compatibility with \strong{FSCR v1} files.
-\item Legacy Zstd (\verb{28 b5 2f fd}): Streaming \code{zstd -dc} decompression.
-\item Legacy Gzip (\verb{1f 8b}, \strong{all existing \code{.rds} files saved by base R!}):
-On Unix, automatically streams through \strong{\code{igzip -dc}} (Intel ISA-L SIMD)
-or \strong{\code{pigz -dc}} when installed (faster with zero file re-saving!).
-\item Uncompressed / bzip2 / xz: Transparent fallback to \code{base::readRDS()}.
+\item \strong{Direct \code{"FSCR"} (\verb{46 53 43 52})}: Concurrent Skeleton \code{R_Unserialize}
+overlapped with background OpenMP \code{pread()} + direct-to-R-heap ZSTD
+decompression (zero intermediate buffer, 0 serial stall, live progress).
+\item \strong{3-Tier Verified Sidecar \code{.fscr} Cache (\code{cache = "auto"} / \code{"build"})}:
+Checks in order \strong{L1 \verb{/dev/shm/FastSC_cache}} (RAM disk, 14+ GB/s, zero
+cold-NFS penalty) -> \strong{L2 \code{cache_dir}} (\verb{~/.cache/FastSC}) -> \strong{L3 shared
+sibling \verb{<file>.fscr}}. Every tier is verified (\verb{< 1 ms}) against the
+40-byte \code{FSCM0001} footer (exact source \code{.rds} size, mtime, and 128 KiB
+head+tail FNV-1a fingerprint). Any mismatch or error safely falls back to
+the untouched portable \code{.rds}.
+\item \strong{Streaming Gzip (\verb{1f 8b}) & Zstd (\verb{28 b5 2f fd})}: On Unix, streams
+directly from \code{igzip -dc} / \code{pigz -dc} / \code{zstd -dc} via a 4 MiB C++ buffer
+into \code{R_Unserialize} with live compressed-byte percentage & ETA.
+\item \strong{Fallback}: Transparent \code{base::readRDS()} for uncompressed / bzip2 / xz.
 }
 }

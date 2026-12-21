@@ -31,6 +31,7 @@
 #' @param eps_harmony Relative convergence tolerance for outer EM loop (default `1e-4`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed (default `42L`).
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return A numeric matrix of batch-corrected embeddings (`N x D`) with
 #'   attributes `n_iter` and `obj_history`.
 #' @export
@@ -51,7 +52,8 @@ fastsc_harmony <- function(data_mat,
                            eps_cluster = 1e-3,
                            eps_harmony = 1e-4,
                            threads = NULL,
-                           seed = 42L) {
+                           seed = 42L,
+                           progress = NULL) {
   if (!is.matrix(data_mat)) data_mat <- as.matrix(data_mat)
   storage.mode(data_mat) <- "double"
   N <- nrow(data_mat)
@@ -114,7 +116,8 @@ fastsc_harmony <- function(data_mat,
     eps_cluster       = as.numeric(eps_cluster),
     eps_harmony       = as.numeric(eps_harmony),
     n_threads         = th,
-    seed              = as.integer(seed)
+    seed              = as.integer(seed),
+    show_progress     = .fastsc_use_progress(progress)
   )
 
   emb <- res$embeddings

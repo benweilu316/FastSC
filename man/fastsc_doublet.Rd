@@ -29,7 +29,8 @@ fastsc_doublet(
   min_cells_sample = 200L,
   add_to_meta = FALSE,
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -110,6 +111,9 @@ safely returned with \code{doublet_score = 0} and \code{predicted_doublet = FALS
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed (default \code{42L}).}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output
+across multi-sample cohorts.}
 }
 \value{
 If \code{add_to_meta = TRUE}, returns updated \code{obj}. Otherwise returns a

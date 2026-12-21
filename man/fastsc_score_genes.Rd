@@ -15,7 +15,8 @@ fastsc_score_genes(
   ctrl = 100L,
   add_to_meta = FALSE,
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -45,6 +46,8 @@ matrix (\verb{N x M}).}
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed for control-gene sampling in \code{method = "seurat"}.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 Numeric matrix (\verb{N x M}, cells x signatures) or updated \code{Seurat} object

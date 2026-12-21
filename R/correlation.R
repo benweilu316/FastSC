@@ -16,6 +16,7 @@
 #' @param assay Assay name (default `"RNA"`).
 #' @param min.cells.gene Minimum expressing cells per gene (default `10L`).
 #' @param threads Optional OpenMP thread count.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return If `Q == 1`, a sorted `data.frame` (`gene`, `cor`, `p_val`,
 #'   `log10_p_val`, `fdr`); if `Q > 1`, a list of matrices (`cor`, `p_val`,
 #'   `log10_p_val`, `fdr`).
@@ -25,7 +26,8 @@ fastsc_gene_cor <- function(obj,
                             method = c("spearman", "pearson"),
                             assay = "RNA",
                             min.cells.gene = 10L,
-                            threads = NULL) {
+                            threads = NULL,
+                            progress = NULL) {
   method <- match.arg(method)
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
@@ -78,7 +80,8 @@ fastsc_gene_cor <- function(obj,
     method         = if (method == "pearson") 0L else 1L,
     scale_factor   = 1e4,
     min_cells_gene = as.integer(min.cells.gene),
-    n_threads      = th
+    n_threads      = th,
+    show_progress  = .fastsc_use_progress(progress)
   )
 
   Q <- ncol(target_mat)

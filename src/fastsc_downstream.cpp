@@ -24,7 +24,8 @@ NumericMatrix fast_module_score_cpp(const List& counts_list,
                                     const NumericVector& weights,     // collapsed weight per (gene, mod)
                                     int n_modules,
                                     double scale_factor = 10000.0,
-                                    int n_threads = 24) {
+                                    int n_threads = 24,
+                                    bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -62,30 +63,50 @@ NumericMatrix fast_module_score_cpp(const List& counts_list,
 
   // Compute row-major scores (N x n_modules), then copy to R column-major matrix
   std::vector<double> scores(static_cast<size_t>(N) * n_modules, 0.0);
+  FastSCProgress prog("ModuleScore", N, show_progress, false, "cells", 150, N >= 5000);
 
   for (int k = 0; k < K; ++k) {
     const auto& v = views[k];
     int64_t off = col_off[k];
+    Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 256) num_threads(T)
+    #pragma omp parallel num_threads(T)
 #endif
-    for (int j = 0; j < v.ncol; ++j) {
-      int64_t gcell = off + j;
-      double u = umi[gcell];
-      if (u <= 0.0) continue;
-      double inv_u = scale_factor / u;
-      double* sc = &scores[static_cast<size_t>(gcell) * n_modules];
-      int ps = v.p[j], pe = v.p[j + 1];
-      for (int idx = ps; idx < pe; ++idx) {
-        int g = v.i[idx];
-        int gs = g_ptr[g], ge = g_ptr[g + 1];
-        if (gs == ge) continue;
-        double lv = std::log1p(v.x[idx] * inv_u);
-        for (int p = gs; p < ge; ++p) {
-          sc[g_mod[p]] += lv * g_wt[p];
+    {
+      int local_done = 0;
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 256)
+#endif
+      for (int j = 0; j < v.ncol; ++j) {
+        int64_t gcell = off + j;
+        double u = umi[gcell];
+        if (u > 0.0) {
+          double inv_u = scale_factor / u;
+          double* sc = &scores[static_cast<size_t>(gcell) * n_modules];
+          int ps = v.p[j], pe = v.p[j + 1];
+          for (int idx = ps; idx < pe; ++idx) {
+            int g = v.i[idx];
+            int gs = g_ptr[g], ge = g_ptr[g + 1];
+            if (gs == ge) continue;
+            double lv = std::log1p(v.x[idx] * inv_u);
+            for (int p = gs; p < ge; ++p) {
+              sc[g_mod[p]] += lv * g_wt[p];
+            }
+          }
+        }
+        if (++local_done >= 512) {
+          prog.add(local_done);
+          local_done = 0;
         }
       }
+      if (local_done > 0) prog.add(local_done);
     }
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells x %d modules",
+                  static_cast<long long>(N), n_modules);
+    prog.finish(sum_buf);
   }
 
   NumericMatrix out(N, n_modules);
@@ -116,7 +137,8 @@ NumericMatrix fast_ucell_cpp(const List& counts_list,
                              const IntegerVector& neg_n_missing,
                              int max_rank = 1500,
                              double w_neg = 1.0,
-                             int n_threads = 24) {
+                             int n_threads = 24,
+                             bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -163,10 +185,12 @@ NumericMatrix fast_ucell_cpp(const List& counts_list,
   const double max_r_plus1 = static_cast<double>(max_rank) + 1.0;
 
   struct GeneVal { double val; int g_loc; };
+  FastSCProgress prog("UCell", N, show_progress, false, "cells", 150, N >= 5000);
 
   for (int k = 0; k < K; ++k) {
     const auto& v = views[k];
     int64_t off = col_off[k];
+    Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
     #pragma omp parallel num_threads(T)
 #endif
@@ -176,6 +200,7 @@ NumericMatrix fast_ucell_cpp(const List& counts_list,
       std::vector<double> ranks(std::max(1, n_sig_genes), max_r_plus1);
       std::vector<int> touched;
       touched.reserve(std::max(1, n_sig_genes));
+      int local_done = 0;
 
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 128)
@@ -184,81 +209,87 @@ NumericMatrix fast_ucell_cpp(const List& counts_list,
         int ps = v.p[j], pe = v.p[j + 1];
         int nz = pe - ps;
         double* sc = &scores[static_cast<size_t>(off + j) * M];
-        if (nz == 0 || n_sig_genes == 0) continue;
-
-        buf.clear();
-        for (int idx = ps; idx < pe; ++idx) {
-          double val = v.x[idx];
-          if (val > 0.0) {
-            buf.push_back({val, g2loc[v.i[idx]]});
+        if (nz > 0 && n_sig_genes > 0) {
+          buf.clear();
+          for (int idx = ps; idx < pe; ++idx) {
+            double val = v.x[idx];
+            if (val > 0.0) {
+              buf.push_back({val, g2loc[v.i[idx]]});
+            }
           }
-        }
-        int n_pos = static_cast<int>(buf.size());
-        if (n_pos == 0) continue;
+          int n_pos = static_cast<int>(buf.size());
+          if (n_pos > 0) {
+            int sort_end = n_pos;
+            if (n_pos > max_rank) {
+              std::nth_element(buf.begin(), buf.begin() + (max_rank - 1), buf.end(),
+                               [](const GeneVal& a, const GeneVal& b) { return a.val > b.val; });
+              double cut_val = buf[max_rank - 1].val;
+              auto mid = std::partition(buf.begin(), buf.end(),
+                                        [cut_val](const GeneVal& a) { return a.val >= cut_val; });
+              sort_end = static_cast<int>(mid - buf.begin());
+            }
+            std::sort(buf.begin(), buf.begin() + sort_end,
+                      [](const GeneVal& a, const GeneVal& b) { return a.val > b.val; });
 
-        // Partition / sort descending; exact average ties even across max_rank boundary!
-        int sort_end = n_pos;
-        if (n_pos > max_rank) {
-          std::nth_element(buf.begin(), buf.begin() + (max_rank - 1), buf.end(),
-                           [](const GeneVal& a, const GeneVal& b) { return a.val > b.val; });
-          double cut_val = buf[max_rank - 1].val;
-          // Move all elements >= cut_val to prefix so tied elements at boundary get exact average rank
-          auto mid = std::partition(buf.begin(), buf.end(),
-                                    [cut_val](const GeneVal& a) { return a.val >= cut_val; });
-          sort_end = static_cast<int>(mid - buf.begin());
-        }
-        std::sort(buf.begin(), buf.begin() + sort_end,
-                  [](const GeneVal& a, const GeneVal& b) { return a.val > b.val; });
-
-        touched.clear();
-        int cur = 0;
-        while (cur < sort_end) {
-          double v0 = buf[cur].val;
-          int nxt = cur + 1;
-          while (nxt < sort_end && buf[nxt].val == v0) nxt++;
-          // 1-based average mid-rank for ties [cur+1 .. nxt]
-          double mr = 0.5 * static_cast<double>((cur + 1) + nxt);
-          if (mr <= static_cast<double>(max_rank)) {
-            for (int q = cur; q < nxt; ++q) {
-              int gl = buf[q].g_loc;
-              if (gl >= 0) {
-                ranks[gl] = mr;
-                touched.push_back(gl);
+            touched.clear();
+            int cur = 0;
+            while (cur < sort_end) {
+              double v0 = buf[cur].val;
+              int nxt = cur + 1;
+              while (nxt < sort_end && buf[nxt].val == v0) nxt++;
+              double mr = 0.5 * static_cast<double>((cur + 1) + nxt);
+              if (mr <= static_cast<double>(max_rank)) {
+                for (int q = cur; q < nxt; ++q) {
+                  int gl = buf[q].g_loc;
+                  if (gl >= 0) {
+                    ranks[gl] = mr;
+                    touched.push_back(gl);
+                  }
+                }
+              } else {
+                break;
               }
+              cur = nxt;
             }
-          } else {
-            break; // remaining elements strictly have rank > max_rank
+
+            for (int m = 0; m < M; ++m) {
+              auto calc_u = [&](const std::vector<int>& s, int n_miss) -> double {
+                int ls_present = static_cast<int>(s.size());
+                int ls = ls_present + std::max(0, n_miss);
+                if (ls == 0) return 0.0;
+                double rsum = static_cast<double>(std::max(0, n_miss)) * max_r_plus1;
+                bool any_sig = false;
+                for (int gl : s) {
+                  double r = ranks[gl];
+                  if (r <= static_cast<double>(max_rank)) any_sig = true;
+                  rsum += r;
+                }
+                if (!any_sig) return 0.0;
+                double u_val = rsum - 0.5 * static_cast<double>(ls) * static_cast<double>(ls + 1);
+                double auc = 1.0 - u_val / (static_cast<double>(ls) * static_cast<double>(max_rank));
+                return std::max(0.0, auc);
+              };
+              double up = calc_u(pos_sets[m], pos_n_missing[m]);
+              double un = (neg_sets[m].empty() && neg_n_missing[m] <= 0) ? 0.0 : calc_u(neg_sets[m], neg_n_missing[m]);
+              sc[m] = std::max(0.0, up - w_neg * un);
+            }
+
+            for (int gl : touched) ranks[gl] = max_r_plus1;
           }
-          cur = nxt;
         }
-
-        // Evaluate exact UCell u_stat for every signature (accounting for missing genes as rank maxRank+1, matching official UCell!)
-        for (int m = 0; m < M; ++m) {
-          auto calc_u = [&](const std::vector<int>& s, int n_miss) -> double {
-            int ls_present = static_cast<int>(s.size());
-            int ls = ls_present + std::max(0, n_miss);
-            if (ls == 0) return 0.0;
-            double rsum = static_cast<double>(std::max(0, n_miss)) * max_r_plus1;
-            bool any_sig = false;
-            for (int gl : s) {
-              double r = ranks[gl];
-              if (r <= static_cast<double>(max_rank)) any_sig = true;
-              rsum += r;
-            }
-            if (!any_sig) return 0.0;
-            double u_val = rsum - 0.5 * static_cast<double>(ls) * static_cast<double>(ls + 1);
-            double auc = 1.0 - u_val / (static_cast<double>(ls) * static_cast<double>(max_rank));
-            return std::max(0.0, auc);
-          };
-          double up = calc_u(pos_sets[m], pos_n_missing[m]);
-          double un = (neg_sets[m].empty() && neg_n_missing[m] <= 0) ? 0.0 : calc_u(neg_sets[m], neg_n_missing[m]);
-          sc[m] = std::max(0.0, up - w_neg * un);
+        if (++local_done >= 256) {
+          prog.add(local_done);
+          local_done = 0;
         }
-
-        // O(|touched|) reset of ranks array
-        for (int gl : touched) ranks[gl] = max_r_plus1;
       }
+      if (local_done > 0) prog.add(local_done);
     }
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells x %d sigs",
+                  static_cast<long long>(N), M);
+    prog.finish(sum_buf);
   }
 
   NumericMatrix out(N, M);
@@ -285,7 +316,8 @@ List fast_pseudobulk_cpp(const List& counts_list,
                          int n_groups,
                          const NumericVector& cell_umi,
                          double scale_factor = 10000.0,
-                         int n_threads = 24) {
+                         int n_threads = 24,
+                         bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -338,6 +370,7 @@ List fast_pseudobulk_cpp(const List& counts_list,
   bool use_cell_par = (T > 1) && (n_groups < T) && (n_groups <= 32) &&
                       (g_ptr[n_groups] >= 4096) &&
                       (per_t_elems * static_cast<size_t>(T) * 24ULL <= (512ULL << 20));
+  FastSCProgress prog("Pseudobulk", g_ptr[n_groups], show_progress, false, "cells", 150, g_ptr[n_groups] >= 5000);
 
   if (use_cell_par) {
     for (int m = 0; m < n_groups; ++m) {
@@ -361,6 +394,7 @@ List fast_pseudobulk_cpp(const List& counts_list,
       double*  lc = t_cnt[tid].data();
       double*  ll = t_log[tid].data();
       int32_t* ln = t_nz[tid].data();
+      int local_done = 0;
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 256)
 #endif
@@ -381,7 +415,12 @@ List fast_pseudobulk_cpp(const List& counts_list,
           ll[pos] += std::log1p(val * inv_u);
           ln[pos] += 1;
         }
+        if (++local_done >= 512) {
+          prog.add(local_done);
+          local_done = 0;
+        }
       }
+      if (local_done > 0) prog.add(local_done);
     }
 
 #ifdef _OPENMP
@@ -440,7 +479,14 @@ List fast_pseudobulk_cpp(const List& counts_list,
         col_l[g] *= inv_nc;
         col_p[g]  = static_cast<double>(nz_c[g]) * inv_nc;
       }
+      prog.add(nc);
     }
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells -> %d groups",
+                  static_cast<long long>(g_ptr[n_groups]), n_groups);
+    prog.finish(sum_buf);
   }
 
   return List::create(
@@ -463,7 +509,8 @@ List fast_gene_cor_cpp(const List& counts_list,
                        int method = 0,                  // 0 = Pearson (log1p), 1 = Exact Spearman
                        double scale_factor = 10000.0,
                        int min_cells_gene = 10,
-                       int n_threads = 24) {
+                       int n_threads = 24,
+                       bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -560,6 +607,7 @@ List fast_gene_cor_cpp(const List& counts_list,
 
   if (method == 0) {
     // EXACT ZERO-DENSE PEARSON CORRELATION (SINGLE PARALLEL PASS!)
+    FastSCProgress prog("GeneCor(Pearson)", N, show_progress, false, "cells", 150, N >= 5000);
     std::vector<std::vector<long double>> t_sx(T, std::vector<long double>(G, 0.0L));
     std::vector<std::vector<long double>> t_sx2(T, std::vector<long double>(G, 0.0L));
     std::vector<std::vector<int64_t>>     t_nz(T, std::vector<int64_t>(G, 0));
@@ -568,6 +616,7 @@ List fast_gene_cor_cpp(const List& counts_list,
     for (int k = 0; k < K; ++k) {
       const auto& v = views[k];
       int64_t off = col_off[k];
+      Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
       #pragma omp parallel num_threads(T)
 #endif
@@ -577,6 +626,7 @@ List fast_gene_cor_cpp(const List& counts_list,
         auto& sx2 = t_sx2[tid];
         auto& nz  = t_nz[tid];
         double* sxy = t_sxy[tid].data();
+        int local_done = 0;
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 256)
@@ -584,22 +634,28 @@ List fast_gene_cor_cpp(const List& counts_list,
         for (int j = 0; j < v.ncol; ++j) {
           int64_t gcell = off + j;
           double u = umi[gcell];
-          if (u <= 0.0) continue;
-          double inv_u = scale_factor / u;
-          const double* yj = &Y_norm[static_cast<size_t>(gcell) * Q];
-          int ps = v.p[j], pe = v.p[j + 1];
-          for (int idx = ps; idx < pe; ++idx) {
-            int g = v.i[idx];
-            double c = v.x[idx];
-            if (c == 0.0) continue;
-            double lv = std::log1p(c * inv_u);
-            sx[g]  += static_cast<long double>(lv);
-            sx2[g] += static_cast<long double>(lv) * static_cast<long double>(lv);
-            nz[g]  += 1;
-            double* dst = sxy + static_cast<size_t>(g) * Q;
-            for (int q = 0; q < Q; ++q) dst[q] += lv * yj[q];
+          if (u > 0.0) {
+            double inv_u = scale_factor / u;
+            const double* yj = &Y_norm[static_cast<size_t>(gcell) * Q];
+            int ps = v.p[j], pe = v.p[j + 1];
+            for (int idx = ps; idx < pe; ++idx) {
+              int g = v.i[idx];
+              double c = v.x[idx];
+              if (c == 0.0) continue;
+              double lv = std::log1p(c * inv_u);
+              sx[g]  += static_cast<long double>(lv);
+              sx2[g] += static_cast<long double>(lv) * static_cast<long double>(lv);
+              nz[g]  += 1;
+              double* dst = sxy + static_cast<size_t>(g) * Q;
+              for (int q = 0; q < Q; ++q) dst[q] += lv * yj[q];
+            }
+          }
+          if (++local_done >= 512) {
+            prog.add(local_done);
+            local_done = 0;
           }
         }
+        if (local_done > 0) prog.add(local_done);
       }
     }
 
@@ -624,6 +680,10 @@ List fast_gene_cor_cpp(const List& counts_list,
         lp_ptr[static_cast<size_t>(q) * G + g] = lpv;
       }
     }
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d genes x %d target(s) (%lld cells)",
+                  G, Q, static_cast<long long>(N));
+    prog.finish(sum_buf);
   } else {
     // EXACT ZERO-DENSE TIE-CORRECTED SPEARMAN CORRELATION!
     // Identity: sum_j (r_gj - r_bar) * Y_norm[j,q] = sum_{nz} (r_gj - r_g0) * Y_norm[j,q]
@@ -632,10 +692,12 @@ List fast_gene_cor_cpp(const List& counts_list,
     struct ValCell { float val; int32_t cell; };
     std::vector<std::vector<int64_t>> t_cnt(T, std::vector<int64_t>(BG, 0));
     double Nd = static_cast<double>(N);
+    FastSCProgress prog("GeneCor(Spearman)", G, show_progress, false, "genes", 150, N >= 5000);
 
     for (int g0 = 0; g0 < G; g0 += BG) {
       int g1 = std::min(G, g0 + BG);
       int bsz = g1 - g0;
+      Rcpp::checkUserInterrupt();
 
       for (int t = 0; t < T; ++t) std::fill(t_cnt[t].begin(), t_cnt[t].begin() + bsz, 0);
       for (int k = 0; k < K; ++k) {
@@ -670,7 +732,10 @@ List fast_gene_cor_cpp(const List& counts_list,
         row_ptr[b + 1] = cur;
       }
       int64_t batch_nnz = row_ptr[bsz];
-      if (batch_nnz == 0) continue;
+      if (batch_nnz == 0) {
+        prog.set(g1, nullptr, false);
+        continue;
+      }
 
       std::vector<ValCell> entries(batch_nnz);
       for (int k = 0; k < K; ++k) {
@@ -768,7 +833,12 @@ List fast_gene_cor_cpp(const List& counts_list,
           lp_ptr[static_cast<size_t>(q) * G + gg] = lpv;
         }
       }
+      prog.set(g1, nullptr, false);
     }
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d genes x %d target(s) (%lld cells)",
+                  G, Q, static_cast<long long>(N));
+    prog.finish(sum_buf);
   }
 
   return List::create(

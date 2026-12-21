@@ -25,7 +25,8 @@ fast_findcluster(
   do_tsne = FALSE,
   k_nn = 20L,
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -72,6 +73,8 @@ reduction and only re-clusters at \code{resolution}.}
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 Updated \code{Seurat} object with \code{pca}, optional \code{harmony}, \code{umap}, and

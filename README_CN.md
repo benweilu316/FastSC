@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-2B6CB0.svg)](DESCRIPTION)
+[![Version: 3.3.0](https://img.shields.io/badge/Version-3.3.0-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,20 @@
 *（基于 4.9 万、21.7 万、44 样本 43.4 万与 118 万多脏器人类单细胞队列及 7.39 亿条真实 FASTQ reads 实测；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
 
 ---
+
+## v3.3.0 重磅升级：3 级指纹校验缓存（<5 秒秒读 25.5 GB）+ 95–100 倍多核标准 gzip 保存 + 全链路实时进度条
+
+在 v3.2.2 通用标准 gzip 默认存盘与 GCC>=14 老环境 `CXXABI_1.3.15` 兼容垫片基础上，**v3.3.0** 彻底释放 48 核 Xeon + AVX-512 + `/dev/shm` 硬件带宽，同时保证**原始 `.rds` 文件 100% 保持标准通用 gzip（`1f 8b`），未装 FastSC 的干净 R 随时可用 `base::readRDS()` 直接打开**（208/208 单元测试全绿）：
+
+* **3 级指纹校验侧车缓存 + 并发骨架/大块重叠读盘（`fast_readRDS` / `fastsc_build_cache`）**：
+  * 自动按 **L1 `/dev/shm/FastSC_cache`**（内存盘 14+ GB/s，消除冷 NFS 限速）→ **L2 `cache_dir`**（`~/.cache/FastSC`）→ **L3 同目录共享 `<file>.fscr`** 三级命中，每级均经 `< 1 ms` 40 字节 `FSCM0001` 尾部指纹校验（源文件大小 + mtime + 首尾 128 KiB FNV-1a + 校验和），源文件一改立刻失效回退，绝不读脏缓存。
+  * **零拷贝重叠并发解码**：`pread()` 直读大块数据，后台 `T-1` 核 OpenMP 直接向预分配 R 向量解压的同时，主线程同步对轻量骨架跑 `R_Unserialize()`。实测 **39.4 万细胞 / 20.25 GB 内存** PDAC 主对象（5.24 GB gzip）读盘从 **`~85 秒` → `3.11–3.60 秒`（较 igzip 管道快 `23.6–27.3×`，较 `base::readRDS` 快 `>55×`）**；3 个对象共 **25.5 GB 内存**合计仅 **`4.71 秒`（较原 104.1 秒快 `22.1×`）**！
+  * 即使在**无任何缓存**（`cache = "never"`）直读原生 gzip 时，新 C++ 4 MiB 流式管道引擎也把读盘从 `~85 秒` 缩短至 **`42.36 秒`（快 `2.0×`）** 且带实时进度与 ETA。
+* **95–100 倍多核并行标准 gzip 存盘（`fast_saveRDS(format = "gzip")`）**：
+  * 全新 **Direct-XDR + 单遍多线程 SIMD `memchr` 哨兵拼接 + `libdeflate` 多成员 RFC 1952 标准 gzip 引擎**：把 `>= 1 MiB` 零属性大向量零拷贝抽离、1.3 秒序列化轻量骨架、12 毫秒全核定位全部哨兵，再用 32–48 核 AVX-512 字节序转换 + `libdeflate` 双缓冲并行写出 100% 标准 gzip `.rds`。
+  * 实测头对头对比 `base::saveRDS(..., compress = "gzip")`：**3.56 GB CAF 对象**从 **`207.12 秒` → `2.18 秒`（实测提速 `95.0×`！）**；**20.25 GB 主图谱（30,708 × 393,581，8.85 亿非零值）**直接落盘写出 `4.54 GB` 标准 gzip 仅需 **`11.32 秒`（机械硬盘）/ `12.38 秒`（`/dev/shm`），提速约 `~100×`！** 且经零 FastSC 的纯净 `Rscript --vanilla` `base::readRDS()` 验通 **`identical() == TRUE`**！
+* **全链路无锁双模式实时进度条（`fastsc_set_progress(TRUE)`）**：
+  * RStudio Console / 交互终端原地 `\r` 平滑刷新进度条、百分比、已处理字节/基因、吞吐量与 ETA；后台脚本重定向日志自动切换干净里程碑换行，绝不刷出 `\r` 乱码。全面覆盖 RDS 读写、Wilcoxon 差异、UCell/AddModuleScore 打分、伪批量、相关性、零稠密 PCA、FastHarmony2、SNN/Louvain、10X 读盘与双胞体检测。
 
 ## v3.2.1 实战盲测升级：原生多线程 C++ Louvain + 通用安全默认存盘 + 全面排雷
 

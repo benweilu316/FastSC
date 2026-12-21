@@ -16,7 +16,8 @@ fastsc_find_all_markers(
   fc_mode = c("seurat_v5", "seurat_v4"),
   min.cells.gene = 10L,
   extra_cols = FALSE,
-  threads = NULL
+  threads = NULL,
+  progress = NULL
 )
 }
 \arguments{
@@ -44,6 +45,9 @@ fastsc_find_all_markers(
 (default \code{FALSE} for strict 7-column Seurat drop-in compatibility).}
 
 \item{threads}{Optional OpenMP thread count.}
+
+\item{progress}{Logical or \code{NULL} (defaults to \code{getOption("fastsc.progress", interactive())})
+controlling live console progress output.}
 }
 \value{
 A \code{data.frame} of cluster markers.

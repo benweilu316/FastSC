@@ -382,7 +382,8 @@ List fast_zero_dense_pca_cpp(const List& counts_list,
                              int oversample = 20,
                              int q_iter = 3,
                              int n_threads = 24,
-                             int seed = 42) {
+                             int seed = 42,
+                             bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -394,6 +395,8 @@ List fast_zero_dense_pca_cpp(const List& counts_list,
   }
   int T = effective_threads(n_threads);
   int prev_blas = save_and_set_blas_threads(1);
+  int total_steps = 3 + q_iter;
+  FastSCProgress prog("PCA", total_steps, show_progress, false, "steps", 150, N >= 5000);
 
   std::vector<int> g2h(G, -1);
   for (int h = 0; h < H; ++h) {
@@ -851,12 +854,16 @@ List fast_zero_dense_pca_cpp(const List& counts_list,
 
   mul_A_Z(Z, L, Q);
   cholqr2_rows_inplace(Q, static_cast<int64_t>(H), L, T, nullptr);
+  prog.set(2, "SVD init");
 
   for (int it = 0; it < q_iter; ++it) {
     mul_At_Q(Q, Z);
     cholqr2_rows_inplace(Z, N, L, T, nullptr);
     mul_A_Z(Z, L, Q);
     cholqr2_rows_inplace(Q, static_cast<int64_t>(H), L, T, nullptr);
+    char det[48];
+    std::snprintf(det, sizeof(det), "power iter %d/%d", it + 1, q_iter);
+    prog.set(2 + it + 1, det);
   }
 
   mul_At_Q(Q, Z);
@@ -959,6 +966,12 @@ List fast_zero_dense_pca_cpp(const List& counts_list,
   for (int c = 0; c < npcs; ++c) stdev[c] = sval[c] * inv_sq;
 
   save_and_set_blas_threads(prev_blas);
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells x %d HVGs -> %d PCs",
+                  static_cast<long long>(N), H, npcs);
+    prog.finish(sum_buf);
+  }
 
   return List::create(
     _["embeddings"]     = embeddings,

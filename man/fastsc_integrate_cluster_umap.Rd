@@ -24,7 +24,8 @@ fastsc_integrate_cluster_umap(
   umap_epochs = 200L,
   min_cluster_size = 10L,
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -71,6 +72,8 @@ full-dataset FastHarmony2 runs up to \code{sketch_harmony_threshold} (default 3M
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 A list with updated \code{obj} and \code{timings}.

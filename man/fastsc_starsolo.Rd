@@ -53,7 +53,7 @@ multi-sample batch reuse (default \code{FALSE}).}
 \item{star_bin}{Optional explicit path to \code{STAR-avx2} / \code{STAR}.}
 
 \item{barcode_suffix}{Optional suffix (e.g., \code{"-1"}) appended to
-\verb{filtered_feature_bc_matrix/barcodes.tsv.gz} for CellRanger/VDJ parity
+\code{filtered_feature_bc_matrix/barcodes.tsv.gz} for exact CellRanger/VDJ parity
 (default \code{""}).}
 
 \item{dry_run}{Logical; if \code{TRUE}, returns the constructed command arguments

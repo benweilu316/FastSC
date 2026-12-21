@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-2B6CB0.svg)](DESCRIPTION)
+[![Version: 3.3.0](https://img.shields.io/badge/Version-3.3.0-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,21 @@
 *(Verified on 49k, 217k, 434k [44-sample], and 1.18M [165-sample, 2.86B non-zeros] human single-cell cohorts plus 739M FASTQ reads on a 24-physical-core / 48-thread Intel Xeon Gold 6126 CPU server — zero GPU required, zero dense coercion, zero downsampling.)*
 
 ---
+
+## What Is New in v3.3.0? (Sub-5s 3-Tier Verified RDS Cache + 95–100× Parallel Standard Gzip `saveRDS` + Live Progress Bars)
+
+Building on v3.2.2's portable-by-default RDS architecture and GCC>=14 Linux `CXXABI_1.3.15` compatibility shim, **v3.3.0** unleashes full multi-core Xeon / AVX-512 + `/dev/shm` hardware bandwidth while keeping every primary `.rds` file **100% standard gzip (`1f 8b`) readable by vanilla `base::readRDS()` without FastSC** (208/208 unit tests passing):
+
+* **Sub-5s Verified 3-Tier Sidecar Read Cache + Concurrent Overlap (`fast_readRDS` / `fastsc_build_cache`)**:
+  * Checks **L1 `/dev/shm/FastSC_cache`** (RAM disk, 14+ GB/s, zero cold-NFS penalty) → **L2 `cache_dir`** (`~/.cache/FastSC`) → **L3 shared sibling `<file>.fscr`** via `< 1 ms` 40-byte `FSCM0001` footer verification (`src_size + src_mtime + 128 KiB head+tail FNV-1a + checksum`). Source `.rds` files stay 100% untouched standard gzip; any edit/overwrite immediately invalidates stale cache and falls back cleanly.
+  * **Zero-Copy Concurrent Overlap**: Decompresses large slabs (`20+ GB`) via `pread()` + `T-1` OpenMP workers directly into pre-allocated R vectors **concurrently** while the R main thread runs `R_Unserialize()` on the lightweight skeleton (`R_ToplevelExec` safe). Real-world **393k-cell / 20.25 GB RAM** PDAC master `.rds` (5.24 GB gzip) read time drops from **`~85 s` → `3.11–3.60 s` (`23.6–27.3×` faster than `igzip` pipe, `>55×` faster than `base::readRDS`)**; loading all 3 PDAC objects (`25.5 GB` RAM) drops from **`104.1 s` → `4.71 s` (`22.1×`)**!
+  * Even **without** any sidecar (`cache = "never"`), the new C++ 4 MiB streaming pipe reader (`fast_read_pipe_rds_cpp`) cuts standard gzip reading from **`~85 s` → `42.36 s` (`2.0×`)** with live `%` and ETA.
+* **95–100× Parallel Standard Gzip `fast_saveRDS(format = "gzip")`**:
+  * New **Direct-XDR + Single-Pass OpenMP SIMD `memchr` Sentinel Splicer + `libdeflate` Multi-Member RFC 1952 Gzip Writer**: Extracts zero-attribute large atomic vectors (`>= 1 MiB`) into typed random-nonce sentinels, serializes the lightweight shadow in `~0.25–1.4 s`, scans for all sentinels in **~2–14 ms** in parallel, and streams double-buffered 4 MiB AVX-512 byte-swapped `libdeflate` gzip members across 32–48 cores.
+  * Real-world head-to-head vs `base::saveRDS(..., compress = "gzip")`: **3.56 GB CAF Seurat v5** drops from **`207.12 s` → `2.18 s` (`95.0×` faster!)**; **20.25 GB Master Seurat v5 (`30,708 × 393,581`, 885M non-zeros)** saves standard `4.54 GB` gzip in **`11.32 s` on HDD / `12.38 s` on `/dev/shm` (`~100×` faster!)** — verified **100% bit-exact (`identical() == TRUE`)** by zero-FastSC `Rscript --vanilla` `base::readRDS()`!
+* **Lock-Free OpenMP-Safe Dual-Mode Progress Bars (`fastsc_set_progress(TRUE)`)**:
+  * Interactive RStudio Console / TTY renders crisp in-place `\r` progress bars (`%`, MB/GB, throughput, elapsed, ETA) without corrupting output; non-interactive redirected logs automatically switch to clean milestone lines (zero `\r` garbage). Enabled across RDS I/O, Wilcoxon markers, UCell/AddModuleScore, Pseudobulk, Gene Cor, Zero-Dense PCA, FastHarmony2, SNN/Louvain, 10X batch loading, and Doublet detection.
+* **Linux GCC>=14 ABI Compatibility (`CXXABI_1.3.15` Shim)**: Compiled libraries automatically wrap `__cxa_call_terminate` so a single shared `FastSC.so` built under conda GCC 14/15 loads seamlessly inside older RStudio Server `libstdc++.so.6.0.30` environments.
 
 ## What Is New in v3.2.1? (Real-World Audit Upgrades + Native C++ Louvain + Universal Safe `saveRDS`)
 

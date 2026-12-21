@@ -22,7 +22,8 @@ fastsc_harmony(
   eps_cluster = 0.001,
   eps_harmony = 1e-04,
   threads = NULL,
-  seed = 42L
+  seed = 42L,
+  progress = NULL
 )
 }
 \arguments{
@@ -67,6 +68,8 @@ runs classical Harmony1 fixed regularization).}
 \item{threads}{Optional OpenMP thread count.}
 
 \item{seed}{Random seed (default \code{42L}).}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 A numeric matrix of batch-corrected embeddings (\verb{N x D}) with

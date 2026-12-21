@@ -87,3 +87,38 @@ fastsc_threads <- function(threads = NULL,
   }
   max(1L, as.integer(th))
 }
+
+#' Enable or Disable FastSC Live Console Progress Bars
+#'
+#' Globally toggles FastSC's lock-free C++17/OpenMP console progress bars across
+#' all I/O (`fast_readRDS`, `fast_saveRDS`, `fastsc_build_cache`) and core
+#' analysis engines (`fastsc_find_all_markers`, `fastsc_find_markers`,
+#' `fastsc_gene_cor`, `fastsc_score_genes`, `fastsc_pseudobulk`,
+#' `fastsc_norm_hvg_pca`, `fastsc_harmony`, `fastsc_doublet`, etc.).
+#'
+#' By default, progress bars are automatically enabled in interactive sessions
+#' (such as RStudio Console or an interactive terminal) and disabled in
+#' non-interactive batch runs unless explicitly turned on via
+#' `fastsc_set_progress(TRUE)` or `options(fastsc.progress = TRUE)`.
+#'
+#' @param enabled Logical (`TRUE`/`FALSE`), or `NULL` to restore automatic
+#'   `interactive()` detection.
+#' @return Invisibly returns the active logical progress setting.
+#' @export
+fastsc_set_progress <- function(enabled = TRUE) {
+  if (is.null(enabled)) {
+    options(fastsc.progress = NULL)
+    return(invisible(interactive()))
+  }
+  val <- isTRUE(enabled)
+  options(fastsc.progress = val)
+  invisible(val)
+}
+
+# Internal helper: resolve effective progress-bar flag
+.fastsc_use_progress <- function(progress = NULL) {
+  if (!is.null(progress)) return(isTRUE(progress))
+  opt <- getOption("fastsc.progress", NULL)
+  if (!is.null(opt)) return(isTRUE(opt))
+  interactive()
+}

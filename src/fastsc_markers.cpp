@@ -28,7 +28,8 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
                                      double pseudocount = 1.0,
                                      bool seurat_v5_fc = true,
                                      int min_cells_gene = 10,
-                                     int n_threads = 24) {
+                                     int n_threads = 24,
+                                     bool show_progress = false) {
   int G = 0;
   int64_t N = 0;
   auto views = extract_csc_list(counts_list, G, N);
@@ -70,10 +71,12 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
 
   // Pre-allocate per-layer static-chunk count buffers
   std::vector<std::vector<int64_t>> t_cnt(T, std::vector<int64_t>(BG, 0));
+  FastSCProgress prog("FindAllMarkers", G, show_progress, false, "genes", 150, N_valid >= 5000);
 
   for (int g0 = 0; g0 < G; g0 += BG) {
     int g1 = std::min(G, g0 + BG);
     int bsz = g1 - g0;
+    Rcpp::checkUserInterrupt();
 
     // Single deterministic static count pass across all layers
     for (int t = 0; t < T; ++t) std::fill(t_cnt[t].begin(), t_cnt[t].begin() + bsz, 0);
@@ -111,7 +114,10 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
       row_ptr[b + 1] = cur;
     }
     int64_t batch_nnz = row_ptr[bsz];
-    if (batch_nnz == 0) continue;
+    if (batch_nnz == 0) {
+      prog.set(g1, nullptr, false);
+      continue;
+    }
 
     std::vector<ValGrp> entries(batch_nnz);
     for (int k = 0; k < K; ++k) {
@@ -233,6 +239,13 @@ DataFrame fast_wilcox_multilayer_cpp(const List& counts_list,
         }
       }
     }
+    prog.set(g1, nullptr, false);
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d genes x %d groups (%lld cells)",
+                  G, n_groups, static_cast<long long>(N_valid));
+    prog.finish(sum_buf);
   }
 
   IntegerVector col_gene(total_out), col_grp(total_out);
@@ -278,7 +291,8 @@ DataFrame fast_wilcox_2grp_cpp(const List& counts_list,
                                bool seurat_v5_fc = true,
                                int min_cells_gene = 1,
                                bool continuity_correct = false,
-                               int n_threads = 24) {
+                               int n_threads = 24,
+                               bool show_progress = false) {
   int G = 0;
   int64_t N_all = 0;
   auto views = extract_csc_list(counts_list, G, N_all);
@@ -328,10 +342,12 @@ DataFrame fast_wilcox_2grp_cpp(const List& counts_list,
   double Nd = static_cast<double>(N_sub);
   double n1n2 = static_cast<double>(n1) * static_cast<double>(n2);
   double mu_U = 0.5 * n1n2;
+  FastSCProgress prog("FindMarkers", G, show_progress, false, "genes", 150, N_sub >= 5000);
 
   for (int g0 = 0; g0 < G; g0 += BG) {
     int g1 = std::min(G, g0 + BG);
     int bsz = g1 - g0;
+    Rcpp::checkUserInterrupt();
 
     for (int t = 0; t < T; ++t) std::fill(t_cnt[t].begin(), t_cnt[t].begin() + bsz, 0);
     for (int k = 0; k < K; ++k) {
@@ -370,7 +386,10 @@ DataFrame fast_wilcox_2grp_cpp(const List& counts_list,
       row_ptr[b + 1] = cur;
     }
     int64_t batch_nnz = row_ptr[bsz];
-    if (batch_nnz == 0) continue;
+    if (batch_nnz == 0) {
+      prog.set(g1, nullptr, false);
+      continue;
+    }
 
     std::vector<ValBin> entries(batch_nnz);
     for (int k = 0; k < K; ++k) {
@@ -483,6 +502,13 @@ DataFrame fast_wilcox_2grp_cpp(const List& counts_list,
       out_pct1[gg]   = static_cast<double>(nz1) / static_cast<double>(n1);
       out_pct2[gg]   = static_cast<double>(nz2) / static_cast<double>(n2);
     }
+    prog.set(g1, nullptr, false);
+  }
+  {
+    char sum_buf[96];
+    std::snprintf(sum_buf, sizeof(sum_buf), "%d genes (%lld vs %lld cells)",
+                  G, static_cast<long long>(n1), static_cast<long long>(n2));
+    prog.finish(sum_buf);
   }
 
   return DataFrame::create(

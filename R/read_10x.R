@@ -92,6 +92,7 @@ fastsc_read_10x <- function(path,
 #' @param return_seurat Logical; if `TRUE` and `SeuratObject` is installed, wraps
 #'   the assembled matrix and QC metadata directly into a `Seurat` object.
 #' @param threads Optional OpenMP thread count (defaults to `fastsc_threads("latency")`).
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return A list containing:
 #'   * `counts`: A unified `dgCMatrix` (or list of `dgCMatrix` chunks if total
 #'     non-zeros exceed `max_nnz_per_chunk`), or `seurat` when `return_seurat = TRUE`.
@@ -122,7 +123,8 @@ fastsc_read_10x_batch <- function(paths,
                                   max_nnz_per_chunk = 2000000000,
                                   strip_ensg_version = TRUE,
                                   return_seurat = FALSE,
-                                  threads = NULL) {
+                                  threads = NULL,
+                                  progress = NULL) {
   gene_align <- match.arg(gene_align)
   join <- match.arg(join)
   t_all <- proc.time()[3]
@@ -363,7 +365,8 @@ fastsc_read_10x_batch <- function(paths,
     rb_mask           = rb_mask,
     hb_mask           = hb_mask,
     max_nnz_per_chunk = as.numeric(max_nnz_per_chunk),
-    n_threads         = th
+    n_threads         = th,
+    show_progress     = .fastsc_use_progress(progress)
   )
   t_read <- proc.time()[3] - t0
 

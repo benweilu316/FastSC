@@ -13,6 +13,7 @@
 #' @param sep Separator when combining multiple `group.by` columns (default `"__"`).
 #' @param min_cells Minimum cells required to retain a pseudobulk profile (default `1L`).
 #' @param threads Optional OpenMP thread count.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return A list with `counts` (`G x M` matrix), `mean_lognorm` (`G x M`),
 #'   `pct_expr` (`G x M`), and `n_cells` (named integer vector).
 #' @export
@@ -22,7 +23,8 @@ fastsc_pseudobulk <- function(obj,
                               assay = "RNA",
                               sep = "__",
                               min_cells = 1L,
-                              threads = NULL) {
+                              threads = NULL,
+                              progress = NULL) {
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
   cells <- attr(counts_list, "cells")
@@ -65,7 +67,8 @@ fastsc_pseudobulk <- function(obj,
     n_groups     = M,
     cell_umi     = as.numeric(cell_umi),
     scale_factor = 1e4,
-    n_threads    = th
+    n_threads    = th,
+    show_progress = .fastsc_use_progress(progress)
   )
 
   keep <- res$n_cells >= as.integer(min_cells)

@@ -10,9 +10,265 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
+#include <string>
+#include <atomic>
+#include <chrono>
 #include <random>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace fastsc {
+
+// Format byte count into compact human-readable string (e.g. "3.77 GB", "512.0 MB")
+inline std::string format_bytes(double b) {
+  char buf[48];
+  if (b >= 1073741824.0) {
+    std::snprintf(buf, sizeof(buf), "%.2f GB", b / 1073741824.0);
+  } else if (b >= 1048576.0) {
+    std::snprintf(buf, sizeof(buf), "%.1f MB", b / 1048576.0);
+  } else if (b >= 1024.0) {
+    std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.0f B", b);
+  }
+  return std::string(buf);
+}
+
+// Detect whether R session is interactive() (called ONCE on R main thread before OpenMP)
+inline bool r_session_is_interactive() {
+  SEXP call = PROTECT(Rf_lang1(Rf_install("interactive")));
+  SEXP res  = PROTECT(Rf_eval(call, R_BaseEnv));
+  bool is_int = (TYPEOF(res) == LGLSXP && Rf_length(res) == 1 && LOGICAL(res)[0] == TRUE);
+  UNPROTECT(2);
+  return is_int;
+}
+
+inline bool stdout_is_tty() {
+#if defined(__unix__) || defined(__APPLE__)
+  return isatty(STDOUT_FILENO) == 1;
+#else
+  return false;
+#endif
+}
+
+// ============================================================================
+// FastSC v3.3.0 — Lock-Free, OpenMP-Safe Dual-Mode Console Progress Bar
+//   * Interactive RStudio Console / TTY: smooth in-place `\r` refresh (>=150ms)
+//     with zero trailing garbage, elapsed time, throughput & ETA.
+//   * Non-interactive redirected log (Rscript > file.log with fastsc.progress=TRUE):
+//     clean newline milestone lines (every 20% or >= 4s) with zero `\r` clutter.
+//   * OpenMP safety guarantee:
+//     - Worker threads ONLY touch `std::atomic<int64_t>` (`add()`).
+//     - Rprintf / R_FlushConsole ONLY execute on thread 0 (`omp_get_thread_num()==0`).
+//     - Rcpp::checkUserInterrupt() is NEVER called inside parallel regions; call
+//       `check_interrupt()` only at serial wave/batch boundaries!
+// ============================================================================
+class FastSCProgress {
+public:
+  FastSCProgress(const std::string& label,
+                 int64_t total,
+                 bool enabled,
+                 bool is_bytes = false,
+                 const std::string& unit_label = "",
+                 int min_delay_ms = 150,
+                 bool force_finish_line = false)
+    : label_(label),
+      total_(total),
+      enabled_(enabled),
+      is_bytes_(is_bytes),
+      unit_label_(unit_label),
+      min_delay_ms_(min_delay_ms),
+      force_finish_(force_finish_line),
+      cr_mode_(false),
+      shown_(false),
+      finished_(false),
+      last_len_(0),
+      last_log_pct_(-1),
+      done_(0) {
+    if (enabled_) {
+      cr_mode_ = r_session_is_interactive() || stdout_is_tty();
+      start_tp_ = std::chrono::steady_clock::now();
+      last_tp_  = start_tp_;
+    }
+  }
+
+  ~FastSCProgress() {
+    if (enabled_ && shown_ && !finished_) {
+      if (cr_mode_) {
+        Rprintf("\n");
+        R_FlushConsole();
+      }
+    }
+  }
+
+  // Thread-safe atomic increment (safe inside #pragma omp parallel!)
+  inline void add(int64_t delta, const char* detail = nullptr) {
+    if (!enabled_) return;
+    int64_t cur = done_.fetch_add(delta, std::memory_order_relaxed) + delta;
+#ifdef _OPENMP
+    if (omp_get_thread_num() == 0) {
+      maybe_render(cur, detail);
+    }
+#else
+    maybe_render(cur, detail);
+#endif
+  }
+
+  // Serial-point update (call outside OpenMP regions; optionally checks R interrupt)
+  inline void set(int64_t cur, const char* detail = nullptr, bool do_check_interrupt = true) {
+    if (do_check_interrupt) Rcpp::checkUserInterrupt();
+    if (!enabled_) return;
+    done_.store(cur, std::memory_order_relaxed);
+    maybe_render(cur, detail);
+  }
+
+  inline void set_total(int64_t new_total) {
+    total_ = new_total;
+  }
+
+  // Call ONLY on main thread outside OpenMP parallel regions
+  inline void finish(const char* summary = nullptr) {
+    if (!enabled_ || finished_) return;
+    finished_ = true;
+    auto now = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(now - start_tp_).count();
+    if (!shown_ && !force_finish_ && elapsed * 1000.0 < static_cast<double>(min_delay_ms_)) {
+      return;
+    }
+    int64_t cur = (total_ > 0) ? total_ : done_.load(std::memory_order_relaxed);
+    render_line(cur, elapsed, true, summary);
+  }
+
+private:
+  void maybe_render(int64_t cur, const char* detail) {
+    auto now = std::chrono::steady_clock::now();
+    double since_start_ms = std::chrono::duration<double, std::milli>(now - start_tp_).count();
+    if (!shown_ && since_start_ms < static_cast<double>(min_delay_ms_)) return;
+
+    double since_last_ms = std::chrono::duration<double, std::milli>(now - last_tp_).count();
+    if (cr_mode_) {
+      if (shown_ && since_last_ms < 150.0) return;
+    } else {
+      // Non-TTY log mode: emit clean newline milestones every 20% or >= 4 seconds
+      int pct = (total_ > 0) ? static_cast<int>(std::min<int64_t>(99, (cur * 100) / total_)) : -1;
+      bool milestone = (pct >= 0 && (pct / 20) > (last_log_pct_ / 20)) || (since_last_ms >= 4000.0);
+      if (shown_ && !milestone) return;
+      if (pct >= 0) last_log_pct_ = pct;
+    }
+    last_tp_ = now;
+    render_line(cur, since_start_ms / 1000.0, false, detail);
+  }
+
+  void render_line(int64_t cur, double elapsed, bool is_final, const char* extra) {
+    static constexpr int BAR_W = 20;
+    char bar[BAR_W + 1];
+    double frac = 0.0;
+    if (total_ > 0) {
+      frac = is_final ? 1.0 : std::max(0.0, std::min(1.0, static_cast<double>(cur) / static_cast<double>(total_)));
+      int filled = static_cast<int>(std::round(frac * BAR_W));
+      for (int i = 0; i < BAR_W; ++i) {
+        if (i < filled) bar[i] = '=';
+        else if (i == filled && !is_final) bar[i] = '>';
+        else bar[i] = ' ';
+      }
+    } else if (is_final) {
+      for (int i = 0; i < BAR_W; ++i) bar[i] = '=';
+    } else {
+      // Streaming unknown-total sliding pulse bar
+      int pos = static_cast<int>(elapsed * 6.0) % (BAR_W - 4);
+      for (int i = 0; i < BAR_W; ++i) {
+        bar[i] = (i >= pos && i < pos + 4) ? '=' : ' ';
+      }
+    }
+    bar[BAR_W] = '\0';
+
+    std::string line;
+    line.reserve(160);
+    char hdr[96];
+    if (total_ > 0 || is_final) {
+      int pct = is_final ? 100 : static_cast<int>(std::min(99.0, std::floor(frac * 100.0)));
+      std::snprintf(hdr, sizeof(hdr), "[FastSC::%s] [%s] %3d%%", label_.c_str(), bar, pct);
+    } else {
+      std::snprintf(hdr, sizeof(hdr), "[FastSC::%s] [%s]  ...", label_.c_str(), bar);
+    }
+    line += hdr;
+
+    if (extra != nullptr && extra[0] != '\0') {
+      line += " | ";
+      line += extra;
+    } else if (is_bytes_) {
+      line += " | ";
+      if (total_ > 0 && !is_final) {
+        line += format_bytes(static_cast<double>(cur)) + "/" + format_bytes(static_cast<double>(total_));
+      } else {
+        line += format_bytes(static_cast<double>(cur));
+      }
+      if (elapsed > 0.05 && cur > 0) {
+        double mbps = (static_cast<double>(cur) / 1048576.0) / elapsed;
+        char sp[40];
+        if (mbps >= 1000.0) std::snprintf(sp, sizeof(sp), " | %.2f GB/s", mbps / 1024.0);
+        else std::snprintf(sp, sizeof(sp), " | %.0f MB/s", mbps);
+        line += sp;
+      }
+    } else if (total_ > 0) {
+      char cnt[80];
+      if (!unit_label_.empty()) {
+        std::snprintf(cnt, sizeof(cnt), " | %lld/%lld %s",
+                      static_cast<long long>(std::min(cur, total_)),
+                      static_cast<long long>(total_), unit_label_.c_str());
+      } else {
+        std::snprintf(cnt, sizeof(cnt), " | %lld/%lld",
+                      static_cast<long long>(std::min(cur, total_)),
+                      static_cast<long long>(total_));
+      }
+      line += cnt;
+    }
+
+    char tm[64];
+    if (!is_final && total_ > 0 && frac > 0.02 && frac < 0.995 && elapsed >= 0.3) {
+      double eta = elapsed * (1.0 - frac) / frac;
+      std::snprintf(tm, sizeof(tm), " | %.1fs (ETA %.1fs)", elapsed, eta);
+    } else {
+      std::snprintf(tm, sizeof(tm), " | %.1fs", elapsed);
+    }
+    line += tm;
+
+    if (cr_mode_) {
+      size_t cur_len = line.size();
+      if (cur_len < last_len_) {
+        line.append(last_len_ - cur_len, ' ');
+      }
+      last_len_ = cur_len;
+      if (is_final) {
+        Rprintf("\r%s\n", line.c_str());
+      } else {
+        Rprintf("\r%s", line.c_str());
+      }
+    } else {
+      Rprintf("%s\n", line.c_str());
+    }
+    R_FlushConsole();
+    shown_ = true;
+  }
+
+  std::string label_;
+  int64_t total_;
+  bool enabled_;
+  bool is_bytes_;
+  std::string unit_label_;
+  int min_delay_ms_;
+  bool force_finish_;
+  bool cr_mode_;
+  bool shown_;
+  bool finished_;
+  size_t last_len_;
+  int last_log_pct_;
+  std::atomic<int64_t> done_;
+  std::chrono::steady_clock::time_point start_tp_;
+  std::chrono::steady_clock::time_point last_tp_;
+};
 
 // Portable OpenMP thread count helper
 inline int effective_threads(int n_threads) {

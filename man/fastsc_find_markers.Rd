@@ -18,7 +18,8 @@ fastsc_find_markers(
   fc_mode = c("seurat_v5", "seurat_v4"),
   min.cells.gene = 1L,
   continuity_correct = FALSE,
-  threads = NULL
+  threads = NULL,
+  progress = NULL
 )
 }
 \arguments{
@@ -59,6 +60,9 @@ or \code{"seurat_v4"} (group-size invariant \code{log2((mean(expm1) + pseudo) / 
 Z-statistic (default \code{FALSE}, matching \code{presto} & Seurat v5 fast Wilcoxon).}
 
 \item{threads}{Optional OpenMP thread count.}
+
+\item{progress}{Logical or \code{NULL} (defaults to \code{getOption("fastsc.progress", interactive())})
+controlling live console progress output.}
 }
 \value{
 A \code{data.frame} with columns \code{p_val}, \code{avg_log2FC}, \code{pct.1}, \code{pct.2},

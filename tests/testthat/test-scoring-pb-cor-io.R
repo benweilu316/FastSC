@@ -70,3 +70,108 @@ test_that("Exact UCell, AddModuleScore, Pseudobulk, Sparse Cor (Pearson/Spearman
   u_miss_ref <- 1.0 - (sum(r_m) - 10 * 11 / 2) / (10 * 60)
   expect_equal(unname(uc_miss[1, 1]), u_miss_ref, tolerance = 1e-10)
 })
+
+test_that("v3.3.0 Verified .fscr Sidecar Cache, Portability Guardrails & Live Progress Bars work cleanly", {
+  skip_if_not_installed("Matrix")
+  set.seed(707)
+  tmp_dir <- tempfile("fastsc_v330_cache_")
+  dir.create(tmp_dir, recursive = TRUE)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+
+  # Include >1 MiB zero-attribute dgCMatrix slots + edge values (NA/NaN/Inf/-Inf/NA_integer_)
+  # to thoroughly exercise 48-core Direct-XDR multi-member gzip AND concurrent FSCR v2 overlap!
+  sp_i <- as.integer(rep(0:99, length.out = 300000L))
+  sp_x <- as.numeric(stats::rnorm(300000L))
+  sp_x[c(1L, 2L, 3L, 4L)] <- c(NA_real_, NaN, Inf, -Inf)
+  sp_mat <- methods::new("dgCMatrix",
+    i = sp_i,
+    p = as.integer(seq(0L, 300000L, by = 100L)),
+    x = sp_x,
+    Dim = c(100L, 3000L),
+    Dimnames = list(paste0("G", 1:100), paste0("C", 1:3000))
+  )
+  int_big <- seq_len(300000L)
+  int_big[10L] <- NA_integer_
+  big_obj <- list(
+    sp   = sp_mat,
+    mat  = matrix(stats::rnorm(250000L), nrow = 500L, ncol = 500L),
+    vec  = int_big,
+    rawb = as.raw(rep(0:255, length.out = 1200000L)),
+    meta = data.frame(id = paste0("C", 1:20), grp = factor(rep(c("PT", "NT"), 10)),
+                      val = seq_len(20), stringsAsFactors = FALSE)
+  )
+  rds_file <- file.path(tmp_dir, "portable_v330.rds")
+
+  # 1. Default fast_saveRDS stays 100% portable multi-member gzip (1f 8b) and opens in base::readRDS()
+  fast_saveRDS(big_obj, rds_file, threads = 4L, sidecar_cache = TRUE, progress = FALSE)
+  con <- file(rds_file, "rb"); hdr <- readBin(con, "raw", 2L); close(con)
+  expect_identical(hdr, as.raw(c(0x1f, 0x8b)))
+  base_back <- base::readRDS(rds_file)
+  expect_identical(base_back, big_obj)
+  expect_true(is.na(base_back$sp@x[1L]) && !is.nan(base_back$sp@x[1L]))
+  expect_true(is.nan(base_back$sp@x[2L]))
+  expect_identical(base_back$sp@x[3L], Inf)
+  expect_identical(base_back$sp@x[4L], -Inf)
+  expect_true(is.na(base_back$vec[10L]))
+
+  # 2. Sidecar <file>.fscr was created with verified FSCM0001 footer & hits fast_readRDS(cache="auto")
+  fscr_sib <- paste0(rds_file, ".fscr")
+  expect_true(file.exists(fscr_sib))
+  expect_true(FastSC:::fast_fscr_verify_meta_cpp(fscr_sib, rds_file))
+  loaded_hit <- fast_readRDS(rds_file, threads = 2L, cache = "auto", progress = FALSE)
+  expect_identical(loaded_hit, big_obj)
+
+  # 3. Direct streaming gzip read (cache = "never") matches identically
+  loaded_direct <- fast_readRDS(rds_file, threads = 2L, cache = "never", progress = FALSE)
+  expect_identical(loaded_direct, big_obj)
+
+  # 4. Tampering/overwriting source .rds invalidates sidecar immediately -> ZERO stale reads!
+  Sys.sleep(1.1)
+  big_obj_v2 <- big_obj
+  big_obj_v2$vec[1L] <- -999999L
+  base::saveRDS(big_obj_v2, rds_file, compress = "gzip")
+  expect_false(FastSC:::fast_fscr_verify_meta_cpp(fscr_sib, rds_file))
+  loaded_v2 <- fast_readRDS(rds_file, threads = 2L, cache = "auto", progress = FALSE)
+  expect_identical(loaded_v2$vec[1L], -999999L)
+
+  # 5. Corrupt/truncated sidecar never breaks fast_readRDS -> safe fallback to source .rds
+  writeBin(as.raw(c(0x46, 0x53, 0x43, 0x52, 0x00, 0x00)), fscr_sib)
+  expect_false(FastSC:::fast_fscr_verify_meta_cpp(fscr_sib, rds_file))
+  expect_identical(fast_readRDS(rds_file, threads = 2L, cache = "auto", progress = FALSE), big_obj_v2)
+
+  # 6. fastsc_build_cache() into custom user cache_dir works & hits cleanly
+  unlink(fscr_sib)
+  cdir <- file.path(tmp_dir, "user_cache")
+  build_df <- fastsc_build_cache(rds_file, location = "cache_dir", cache_dir = cdir,
+                                 threads = 2L, progress = FALSE)
+  expect_equal(build_df$status[1L], "built")
+  expect_true(file.exists(build_df$cache[1L]))
+  expect_true(FastSC:::fast_fscr_verify_meta_cpp(build_df$cache[1L], rds_file))
+  expect_identical(
+    fast_readRDS(rds_file, threads = 2L, cache = "auto", cache_dir = cdir, progress = FALSE),
+    big_obj_v2
+  )
+
+  # 7. Second call to fastsc_build_cache() detects up_to_date
+  build_df2 <- fastsc_build_cache(rds_file, location = "cache_dir", cache_dir = cdir,
+                                  threads = 2L, progress = FALSE)
+  expect_equal(build_df2$status[1L], "up_to_date")
+
+  # 8. Progress bar toggle & execution with progress = TRUE runs cleanly across all engines
+  old_opt <- getOption("fastsc.progress", NULL)
+  on.exit(options(fastsc.progress = old_opt), add = TRUE)
+  expect_true(fastsc_set_progress(TRUE))
+  expect_true(isTRUE(getOption("fastsc.progress")))
+  expect_identical(
+    fast_readRDS(rds_file, threads = 2L, cache = "auto", cache_dir = cdir, progress = TRUE),
+    big_obj_v2
+  )
+  # Also test cache = "build" auto-creation into custom cache_dir
+  unlink(build_df$cache[1L])
+  loaded_autobuild <- fast_readRDS(rds_file, threads = 2L, cache = "build",
+                                   cache_dir = cdir, cache_min_bytes = 1024, progress = TRUE)
+  expect_identical(loaded_autobuild, big_obj_v2)
+  expect_true(file.exists(build_df$cache[1L]))
+  expect_true(FastSC:::fast_fscr_verify_meta_cpp(build_df$cache[1L], rds_file))
+  expect_false(fastsc_set_progress(FALSE))
+})

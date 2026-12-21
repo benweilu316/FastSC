@@ -25,7 +25,8 @@ fastsc_read_10x_batch(
   max_nnz_per_chunk = 2e+09,
   strip_ensg_version = TRUE,
   return_seurat = FALSE,
-  threads = NULL
+  threads = NULL,
+  progress = NULL
 )
 }
 \arguments{
@@ -86,14 +87,12 @@ Defaults to the majority naming convention across samples.}
 \item{max_nnz_per_chunk}{Maximum non-zeros per output \code{dgCMatrix} chunk
 (default \code{2e9}, safely below R's 32-bit \code{2^31 - 1} sparse index limit).}
 
-\item{strip_ensg_version}{Logical; strip trailing \code{.N} version suffixes from true
-Ensembl IDs (\verb{^ENS[A-Z]*G[0-9]+\.[0-9]+$}) during cross-reference alignment
-without modifying dotted gene symbols (default \code{TRUE}).}
-
 \item{return_seurat}{Logical; if \code{TRUE} and \code{SeuratObject} is installed, wraps
 the assembled matrix and QC metadata directly into a \code{Seurat} object.}
 
 \item{threads}{Optional OpenMP thread count (defaults to \code{fastsc_threads("latency")}).}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 A list containing:

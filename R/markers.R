@@ -36,6 +36,8 @@
 #' @param continuity_correct Logical; apply +/-0.5 continuity correction to Wilcoxon
 #'   Z-statistic (default `FALSE`, matching `presto` & Seurat v5 fast Wilcoxon).
 #' @param threads Optional OpenMP thread count.
+#' @param progress Logical or `NULL` (defaults to `getOption("fastsc.progress", interactive())`)
+#'   controlling live console progress output.
 #' @return A `data.frame` with columns `p_val`, `avg_log2FC`, `pct.1`, `pct.2`,
 #'   `p_val_adj`, `fdr`, `log10_p_val`, `z_stat`, `auc`, and `gene`, sorted by
 #'   statistical significance (`log10_p_val`) and effect size (`avg_log2FC`).
@@ -53,7 +55,8 @@ fastsc_find_markers <- function(obj,
                                 fc_mode = c("seurat_v5", "seurat_v4"),
                                 min.cells.gene = 1L,
                                 continuity_correct = FALSE,
-                                threads = NULL) {
+                                threads = NULL,
+                                progress = NULL) {
   fc_mode <- match.arg(fc_mode)
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
@@ -108,7 +111,8 @@ fastsc_find_markers <- function(obj,
     seurat_v5_fc       = identical(fc_mode, "seurat_v5"),
     min_cells_gene     = as.integer(min.cells.gene),
     continuity_correct = isTRUE(continuity_correct),
-    n_threads          = th
+    n_threads          = th,
+    show_progress      = .fastsc_use_progress(progress)
   )
 
   # Compute BH FDR & Bonferroni across all G genes BEFORE threshold filtering
@@ -170,6 +174,8 @@ fastsc_find_markers <- function(obj,
 #' @param extra_cols Logical; if `TRUE`, append `auc`, `log10_p_val`, and `fdr` columns
 #'   (default `FALSE` for strict 7-column Seurat drop-in compatibility).
 #' @param threads Optional OpenMP thread count.
+#' @param progress Logical or `NULL` (defaults to `getOption("fastsc.progress", interactive())`)
+#'   controlling live console progress output.
 #' @return A `data.frame` of cluster markers.
 #' @export
 fastsc_find_all_markers <- function(obj,
@@ -183,7 +189,8 @@ fastsc_find_all_markers <- function(obj,
                                     fc_mode = c("seurat_v5", "seurat_v4"),
                                     min.cells.gene = 10L,
                                     extra_cols = FALSE,
-                                    threads = NULL) {
+                                    threads = NULL,
+                                    progress = NULL) {
   fc_mode <- match.arg(fc_mode)
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
@@ -224,7 +231,8 @@ fastsc_find_all_markers <- function(obj,
     pseudocount    = as.numeric(pseudocount.use),
     seurat_v5_fc   = identical(fc_mode, "seurat_v5"),
     min_cells_gene = as.integer(min.cells.gene),
-    n_threads      = th
+    n_threads      = th,
+    show_progress  = .fastsc_use_progress(progress)
   )
 
   keep <- (pmax(res$pct.1, res$pct.2) >= min.pct) &

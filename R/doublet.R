@@ -71,6 +71,8 @@
 #'   `scrublet_score` into metadata and returns the updated object.
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed (default `42L`).
+#' @param progress Logical or `NULL` controlling live console progress output
+#'   across multi-sample cohorts.
 #' @return If `add_to_meta = TRUE`, returns updated `obj`. Otherwise returns a
 #'   list with:
 #'   * `results`: Per-cell `data.frame` (`cell_id`, `batch`, `doublet_score`,
@@ -104,11 +106,31 @@ fastsc_doublet <- function(obj,
                            min_cells_sample = 200L,
                            add_to_meta = FALSE,
                            threads = NULL,
-                           seed = 42L) {
+                           seed = 42L,
+                           progress = NULL) {
   method <- match.arg(method)
   knn_backend <- match.arg(knn_backend)
   t_all <- proc.time()[3]
   mode_hybrid <- identical(method, "hybrid")
+  show_prog <- .fastsc_use_progress(progress)
+  report_dbl_prog <- function(idx, total, label) {
+    if (!show_prog || total < 2L) return(invisible(NULL))
+    pct <- as.integer(round(100 * idx / total))
+    filled <- as.integer(round(20 * idx / total))
+    bar <- paste0(
+      strrep("=", filled),
+      if (filled < 20L) ">" else "",
+      strrep(" ", max(0L, 20L - filled - if (filled < 20L) 1L else 0L))
+    )
+    el <- proc.time()[3] - t_all
+    msg <- sprintf("[FastSC::Doublet] [%s] %3d%% | %d/%d (%s) | %.1fs", bar, pct, idx, total, label, el)
+    if (interactive()) {
+      cat(if (idx == total) paste0("\r", msg, "\n") else paste0("\r", msg))
+    } else if (idx == total || idx == 1L || (idx %% max(1L, total %/% 5L) == 0L)) {
+      cat(msg, "\n", sep = "")
+    }
+    utils::flush.console()
+  }
 
   # Helper to run single-sample dgCMatrix cleanly (supports zero-copy col_idx!)
   run_one_matrix <- function(mat, batch_label, sample_seed, col_idx = NULL, cell_names = NULL) {
@@ -308,7 +330,9 @@ fastsc_doublet <- function(obj,
     nms <- names(obj)
     if (is.null(nms)) nms <- paste0("Sample_", seq_along(obj))
     per_res <- lapply(seq_along(obj), function(k) {
-      run_one_matrix(obj[[k]], nms[k], as.integer(seed) + k - 1L)
+      out_k <- run_one_matrix(obj[[k]], nms[k], as.integer(seed) + k - 1L)
+      report_dbl_prog(k, length(obj), nms[k])
+      out_k
     })
   } else {
     cl <- fastsc_get_counts_list(obj, assay = assay)
@@ -371,8 +395,10 @@ fastsc_doublet <- function(obj,
         if (!base::inherits(mat_full, "dgCMatrix")) mat_full <- methods::as(mat_full, "dgCMatrix")
         per_res <- lapply(seq_along(ub), function(k) {
           idx <- idx_list[[k]]
-          run_one_matrix(mat_full, ub[k], as.integer(seed) + k - 1L,
-                         col_idx = idx, cell_names = cells_all[idx])
+          out_k <- run_one_matrix(mat_full, ub[k], as.integer(seed) + k - 1L,
+                                  col_idx = idx, cell_names = cells_all[idx])
+          report_dbl_prog(k, length(ub), ub[k])
+          out_k
         })
       } else {
         # Map cell ranges across layers (zero-copy when a batch sits in 1 layer!)
@@ -388,8 +414,10 @@ fastsc_doublet <- function(obj,
           if (length(hit_layers) == 1L) {
             l <- hit_layers[1L]
             loc <- idx_g - layer_starts[l] + 1L
-            run_one_matrix(cl[[l]], b_name, as.integer(seed) + k - 1L,
-                           col_idx = loc, cell_names = cells_all[idx_g])
+            out_k <- run_one_matrix(cl[[l]], b_name, as.integer(seed) + k - 1L,
+                                    col_idx = loc, cell_names = cells_all[idx_g])
+            report_dbl_prog(k, length(ub), b_name)
+            out_k
           } else {
             parts <- list()
             for (l in hit_layers) {
@@ -400,7 +428,9 @@ fastsc_doublet <- function(obj,
               parts[[length(parts) + 1L]] <- sub_m
             }
             mat_b <- do.call(cbind, parts)
-            run_one_matrix(mat_b, b_name, as.integer(seed) + k - 1L)
+            out_k <- run_one_matrix(mat_b, b_name, as.integer(seed) + k - 1L)
+            report_dbl_prog(k, length(ub), b_name)
+            out_k
           }
         })
       }

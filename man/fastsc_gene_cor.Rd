@@ -10,7 +10,8 @@ fastsc_gene_cor(
   method = c("spearman", "pearson"),
   assay = "RNA",
   min.cells.gene = 10L,
-  threads = NULL
+  threads = NULL,
+  progress = NULL
 )
 }
 \arguments{
@@ -31,6 +32,8 @@ fastsc_gene_cor(
 \item{min.cells.gene}{Minimum expressing cells per gene (default \code{10L}).}
 
 \item{threads}{Optional OpenMP thread count.}
+
+\item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
 If \code{Q == 1}, a sorted \code{data.frame} (\code{gene}, \code{cor}, \code{p_val},

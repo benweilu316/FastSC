@@ -29,6 +29,7 @@
 #' @param min_cluster_size Minimum cluster size for singleton merging (default `10L`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return A list with updated `obj` and `timings`.
 #' @export
 fastsc_integrate_cluster_umap <- function(obj,
@@ -50,7 +51,8 @@ fastsc_integrate_cluster_umap <- function(obj,
                                           umap_epochs = 200L,
                                           min_cluster_size = 10L,
                                           threads = NULL,
-                                          seed = 42L) {
+                                          seed = 42L,
+                                          progress = NULL) {
   if (!requireNamespace("SeuratObject", quietly = TRUE)) {
     stop("Package 'SeuratObject' is required for fastsc_integrate_cluster_umap().")
   }
@@ -92,7 +94,7 @@ fastsc_integrate_cluster_umap <- function(obj,
           data_mat = mat_in, meta_data = obj@meta.data, vars_use = batch_var,
           theta = harmony_theta, alpha = harmony_alpha,
           max_iter_harmony = as.integer(harmony_max_iter),
-          threads = th, seed = seed
+          threads = th, seed = seed, progress = progress
         )
         timings$harmony_sec <- proc.time()[3] - t0
       } else {
@@ -137,7 +139,8 @@ fastsc_integrate_cluster_umap <- function(obj,
 
   # 3. Parallel C++ Exact Jaccard SNN Graph
   t0 <- proc.time()[3]
-  snn <- fast_snn_from_knn_cpp(knn$idx, prune_snn = 1.0 / 15.0, n_threads = th)
+  show_prog <- .fastsc_use_progress(progress)
+  snn <- fast_snn_from_knn_cpp(knn$idx, prune_snn = 1.0 / 15.0, n_threads = th, show_progress = show_prog)
   timings$snn_sec <- proc.time()[3] - t0
 
   # 4. Native OpenMP C++ CSR Louvain (zero igraph overhead!) or parallel C-igraph Leiden
@@ -180,7 +183,8 @@ fastsc_integrate_cluster_umap <- function(obj,
       n_iter           = 10L,
       seed             = as.integer(seed),
       group_singletons = (as.integer(min_cluster_size) <= 1L),
-      n_threads        = th
+      n_threads        = th,
+      show_progress    = show_prog
     )
     cl_list <- lapply(lv_res$clusters, function(raw_cl) {
       merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
@@ -275,6 +279,7 @@ fastsc_integrate_cluster_umap <- function(obj,
 #' @param k_nn Nearest neighbors for HNSW-KNN (default `20L`).
 #' @param threads Optional OpenMP thread count.
 #' @param seed Random seed.
+#' @param progress Logical or `NULL` controlling live console progress output.
 #' @return Updated `Seurat` object with `pca`, optional `harmony`, `umap`, and
 #'   clustering metadata (`seurat_clusters` and `fast_<alg>_res.<r>`).
 #' @export
@@ -298,7 +303,8 @@ fast_findcluster <- function(scRNA,
                              do_tsne = FALSE,
                              k_nn = 20L,
                              threads = NULL,
-                             seed = 42L) {
+                             seed = 42L,
+                             progress = NULL) {
   if (!requireNamespace("SeuratObject", quietly = TRUE)) {
     stop("Package 'SeuratObject' is required for fast_findcluster().")
   }
@@ -313,7 +319,7 @@ fast_findcluster <- function(scRNA,
       scRNA, assay = assay, mode = mode, theta_mode = theta_mode,
       vars.to.regress = vars.to.regress,
       n_hvg = as.integer(n_hvg), npcs = max(as.integer(npcs), max(pc.num)),
-      q_iter = 3L, reduction_name = "pca", threads = threads, seed = seed
+      q_iter = 3L, reduction_name = "pca", threads = threads, seed = seed, progress = progress
     )
     SeuratObject::VariableFeatures(scRNA, assay = prep$assay) <- prep$hvg
     scRNA[["pca"]] <- prep$dimreduc
@@ -342,7 +348,7 @@ fast_findcluster <- function(scRNA,
     k_nn = k_nn,
     resolutions = resolution, cluster_alg = cluster_alg,
     do_umap = isTRUE(reduction) && isTRUE(do_umap),
-    threads = threads, seed = seed
+    threads = threads, seed = seed, progress = progress
   )
   out <- ds$obj
   if (isTRUE(reduction) && isTRUE(do_tsne)) {
