@@ -2,14 +2,14 @@
 % Please edit documentation in R/io.R
 \name{fast_saveRDS}
 \alias{fast_saveRDS}
-\title{Ultra-Fast Multithreaded RDS Save (40-Core Zero-Copy Slab-Parallel FSCR v2)}
+\title{Ultra-Fast Multithreaded RDS Save (Portable Standard Gzip Default + Opt-In FSCR v2)}
 \usage{
 fast_saveRDS(
   object,
   file,
   threads = fastsc_threads(track = "latency"),
   level = 3L,
-  format = c("fastsc", "gzip", "zstd", "rds"),
+  format = c("gzip", "rds", "zstd", "fastsc"),
   slab_min_bytes = 1048576
 )
 }
@@ -20,12 +20,13 @@ fast_saveRDS(
 
 \item{threads}{Integer number of compression threads.}
 
-\item{level}{Compression level (1-19 for Zstd; default \code{3L} gives best
-speed/ratio tradeoff, \code{1L} maximizes raw throughput).}
+\item{level}{Compression level (default \code{3L}; \code{1-9} for \code{pigz},
+\code{1-3} for \code{igzip}, \code{1-19} for Zstd/FSCR).}
 
-\item{format}{Serialization container: \code{"fastsc"} (default, 40-core zero-copy
-parallel read + write), \code{"gzip"} (universal standard gzip accelerated via
-\code{pigz}/\code{igzip}), \code{"zstd"} (legacy single-stream zstd RDS), or \code{"rds"}.}
+\item{format}{Serialization container: \code{"gzip"} (default, portable standard
+RDS readable by vanilla \code{base::readRDS()}), \code{"rds"} (uncompressed
+standard RDS), \code{"zstd"}, or \code{"fastsc"} (opt-in 40-core local cache,
+requires FastSC to read).}
 
 \item{slab_min_bytes}{Minimum vector byte size eligible for zero-copy parallel
 slab extraction in \code{"fastsc"} mode (default \code{1048576}, i.e., 1 MiB).}
@@ -34,18 +35,16 @@ slab extraction in \code{"fastsc"} mode (default \code{1048576}, i.e., 1 MiB).}
 Invisibly returns \code{file}.
 }
 \description{
-Serializes large R / Seurat objects at extreme speed with three formats:
+Serializes large R / Seurat objects quickly with four formats:
 \itemize{
-\item \code{format = "fastsc"} (default): Native C++17 \strong{FSCR v2} engine. Extracts
-large non-object atomic vectors (\verb{>= 1 MiB}, such as \code{dgCMatrix} \verb{@i}/\verb{@x},
-\code{scale.data}, and PCA/Harmony embeddings) zero-copy into a slab table so
-R's single-threaded \code{R_Serialize()} runs on \verb{< 1\%} of the object skeleton,
-while all large vectors are compressed \strong{directly from R heap memory} in
-parallel across up to 40 cores with Zstandard (or portable zlib fallback).
-Preserves every R / Seurat v4/v5 / S4 / Assay5 object bit-exact
-(\code{identical(orig, loaded) == TRUE}).
-\item \code{format = "zstd"}: Single-stream \code{zstd -T} pipe wrapping standard RDS
-(readable via \code{fast_readRDS()} or \verb{zstd -dc file.rds | ...}).
-\item \code{format = "rds"}: Standard uncompressed base \code{saveRDS()}.
+\item \code{format = "gzip"} (default): 100\% portable standard R \code{.rds}
+(gzip magic \code{1f 8b}), readable by vanilla \code{base::readRDS()} without
+installing \code{FastSC}. On Unix, accelerates compression via multithreaded
+\code{pigz} or SIMD \code{igzip}.
+\item \code{format = "rds"}: Standard uncompressed \code{base::saveRDS()}.
+\item \code{format = "zstd"}: Single-stream \code{zstd -T} pipe wrapping standard RDS.
+\item \code{format = "fastsc"} (opt-in local cache): Native C++17 \strong{FSCR v2}
+engine requiring \code{FastSC::fast_readRDS()} to load; prefer \code{.fscr}
+extension when used.
 }
 }

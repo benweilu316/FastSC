@@ -1,25 +1,27 @@
-#' Ultra-Fast Multithreaded RDS Save (40-Core Zero-Copy Slab-Parallel FSCR v2)
+#' Ultra-Fast Multithreaded RDS Save (Portable Standard Gzip Default + Opt-In FSCR v2)
 #'
-#' Serializes large R / Seurat objects at extreme speed with three formats:
-#' * `format = "fastsc"` (default): Native C++17 **FSCR v2** engine. Extracts
-#'   large non-object atomic vectors (`>= 1 MiB`, such as `dgCMatrix` `@i`/`@x`,
-#'   `scale.data`, and PCA/Harmony embeddings) zero-copy into a slab table so
-#'   R's single-threaded `R_Serialize()` runs on `< 1%` of the object skeleton,
-#'   while all large vectors are compressed **directly from R heap memory** in
-#'   parallel across up to 40 cores with Zstandard (or portable zlib fallback).
-#'   Preserves every R / Seurat v4/v5 / S4 / Assay5 object bit-exact
-#'   (`identical(orig, loaded) == TRUE`).
+#' Serializes large R / Seurat objects quickly with four formats:
+#' * `format = "gzip"` (default): **100% portable standard R `.rds`** (gzip magic
+#'   `1f 8b`), readable by vanilla `base::readRDS()` on any machine without
+#'   installing `FastSC`. On Unix, automatically accelerates compression via
+#'   multithreaded `pigz` or SIMD `igzip` when available.
+#' * `format = "rds"`: Standard uncompressed `base::saveRDS()`.
 #' * `format = "zstd"`: Single-stream `zstd -T` pipe wrapping standard RDS
 #'   (readable via `fast_readRDS()` or `zstd -dc file.rds | ...`).
-#' * `format = "rds"`: Standard uncompressed base `saveRDS()`.
+#' * `format = "fastsc"` (opt-in local cache): Native C++17 **FSCR v2** engine.
+#'   Extracts large non-object atomic vectors (`>= 1 MiB`) zero-copy into a slab
+#'   table and compresses in parallel across up to 40 cores. Requires
+#'   `FastSC::fast_readRDS()` to load; prefer a `.fscr` extension when used.
 #'
 #' @param object Any R / Seurat / SingleCellExperiment object to save.
 #' @param file Output file path.
 #' @param threads Integer number of compression threads.
-#' @param level Compression level (1-19 for Zstd; default `3L` gives best
-#'   speed/ratio tradeoff, `1L` maximizes raw throughput).
-#' @param format Serialization container: `"fastsc"` (default, 40-core zero-copy
-#'   parallel read + write), `"zstd"` (legacy single-stream zstd RDS), or `"rds"`.
+#' @param level Compression level (default `3L`; `1-9` for `pigz`, `1-3` for
+#'   `igzip`, `1-19` for Zstd/FSCR).
+#' @param format Serialization container: `"gzip"` (default, portable standard
+#'   RDS readable by vanilla `base::readRDS()`), `"rds"` (uncompressed standard
+#'   RDS), `"zstd"`, or `"fastsc"` (opt-in 40-core local cache, requires FastSC
+#'   to read).
 #' @param slab_min_bytes Minimum vector byte size eligible for zero-copy parallel
 #'   slab extraction in `"fastsc"` mode (default `1048576`, i.e., 1 MiB).
 #' @return Invisibly returns `file`.
@@ -28,11 +30,22 @@ fast_saveRDS <- function(object,
                          file,
                          threads = fastsc_threads(track = "latency"),
                          level = 3L,
-                         format = c("fastsc", "gzip", "zstd", "rds"),
+                         format = c("gzip", "rds", "zstd", "fastsc"),
                          slab_min_bytes = 1048576) {
   format <- match.arg(format)
   file <- path.expand(file)
   if (identical(format, "fastsc")) {
+    if (isTRUE(getOption("fastsc.warn_fscr_rds", TRUE)) &&
+        grepl("\\.rds$", file, ignore.case = TRUE) &&
+        !grepl("\\.fscr\\.rds$", file, ignore.case = TRUE)) {
+      warning(
+        "Saving FastSC-only FSCR format with a plain '.rds' extension ('", basename(file),
+        "'). Vanilla base::readRDS() without FastSC cannot open FSCR files. ",
+        "Use default format = 'gzip' for portable .rds files, or name private caches '*.fscr' ",
+        "(silence with options(fastsc.warn_fscr_rds = FALSE)).",
+        call. = FALSE
+      )
+    }
     fast_save_fscr_cpp(
       obj            = object,
       file           = file,
@@ -49,10 +62,13 @@ fast_saveRDS <- function(object,
     if (identical(.Platform$OS.type, "unix")) {
       pigz_bin  <- unname(Sys.which("pigz"))
       igzip_bin <- unname(Sys.which("igzip"))
+      lvl_int   <- suppressWarnings(as.integer(level))
+      if (is.na(lvl_int) || lvl_int < 1L) lvl_int <- 3L
       comp_cmd <- if (nzchar(pigz_bin) && file.exists(pigz_bin)) {
-        sprintf("%s -c -p %d -1 > %s", shQuote(pigz_bin), max(1L, min(8L, as.integer(threads))), shQuote(file))
+        sprintf("%s -c -p %d -%d > %s", shQuote(pigz_bin),
+                max(1L, min(8L, as.integer(threads))), min(9L, lvl_int), shQuote(file))
       } else if (nzchar(igzip_bin) && file.exists(igzip_bin)) {
-        sprintf("%s -c -1 > %s", shQuote(igzip_bin), shQuote(file))
+        sprintf("%s -c -%d > %s", shQuote(igzip_bin), min(3L, lvl_int), shQuote(file))
       } else {
         ""
       }

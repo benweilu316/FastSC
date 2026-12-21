@@ -352,10 +352,22 @@ test_that("fast_saveRDS / fast_readRDS (FSCR v2 zero-copy slabs + legacy gzip) p
   obj_fscr <- fast_readRDS(f_fscr, threads = 2L)
   expect_true(identical(obj, obj_fscr))
 
-  # 1b. Root-level standalone large vector (not wrapped in list/S4)
+  # 1b. Default fast_saveRDS() MUST produce portable standard gzip readable by vanilla base::readRDS()
+  f_def <- file.path(tmp, "default_portable.rds")
+  fast_saveRDS(obj, f_def, threads = 2L)
+  expect_equal(readBin(f_def, "raw", n = 2L), as.raw(c(0x1f, 0x8b)))
+  expect_true(identical(obj, base::readRDS(f_def)))
+  expect_true(identical(obj, fast_readRDS(f_def, threads = 2L)))
+
+  # 1c. Root-level standalone large vector in opt-in FSCR mode + plain .rds extension warning guardrail
   f_root <- file.path(tmp, "root_vec.fscr.rds")
-  fast_saveRDS(big_mat, f_root, threads = 2L)
+  expect_silent(fast_saveRDS(big_mat, f_root, threads = 2L, format = "fastsc"))
+  expect_equal(rawToChar(readBin(f_root, "raw", n = 4L)), "FSCR")
   expect_true(identical(big_mat, fast_readRDS(f_root, threads = 2L)))
+
+  f_warn <- file.path(tmp, "plain_ext_fscr.rds")
+  expect_warning(fast_saveRDS(big_mat, f_warn, threads = 2L, format = "fastsc"), "Vanilla base::readRDS")
+  expect_equal(rawToChar(readBin(f_warn, "raw", n = 4L)), "FSCR")
 
   # 2. Legacy base::saveRDS (gzip) read via fast_readRDS (igzip/pigz/base fallback)
   f_gz <- file.path(tmp, "legacy_base.rds")
@@ -382,7 +394,10 @@ test_that("fast_saveRDS / fast_readRDS (FSCR v2 zero-copy slabs + legacy gzip) p
   expect_true(identical(obj, base::readRDS(uenv$f_drop)))
   expect_true(identical(obj, evalq(readRDS(f_drop), envir = uenv)))
   expect_true(identical(obj, evalq(readRDS(f_gz), envir = uenv)))
-  evalq(saveRDS(obj, f_fscr, compress = "fastsc"), envir = uenv)
+  expect_warning(
+    evalq(saveRDS(obj, f_fscr, compress = "fastsc"), envir = uenv),
+    "Vanilla base::readRDS"
+  )
   expect_equal(rawToChar(readBin(uenv$f_fscr, "raw", n = 4L)), "FSCR")
   expect_true(identical(obj, evalq(readRDS(f_fscr), envir = uenv)))
   fastsc_deactivate(verbose = FALSE)
