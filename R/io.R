@@ -58,7 +58,7 @@
   if (!dir.exists(out_dir)) {
     dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
     if (isTRUE(shared_dir_mode) && identical(.Platform$OS.type, "unix")) {
-      try(Sys.chmod(out_dir, mode = "0777", use_umask = FALSE), silent = TRUE)
+      try(Sys.chmod(out_dir, mode = "1777", use_umask = FALSE), silent = TRUE)
     }
   }
   tmp_fscr <- paste0(target_fscr, ".tmp.", Sys.getpid())
@@ -93,7 +93,7 @@
   if (!dir.exists(out_dir)) {
     dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
     if (isTRUE(shared_dir_mode) && identical(.Platform$OS.type, "unix")) {
-      try(Sys.chmod(out_dir, mode = "0777", use_umask = FALSE), silent = TRUE)
+      try(Sys.chmod(out_dir, mode = "1777", use_umask = FALSE), silent = TRUE)
     }
   }
   tmp_fscr <- paste0(target_fscr, ".tmp.", Sys.getpid())
@@ -372,19 +372,22 @@ fast_readRDS <- function(file,
       cand <- entry$path
       if (nzchar(cand) && file.exists(cand) && isTRUE(fast_fscr_verify_meta_cpp(cand, file))) {
         obj_hit <- tryCatch(
-          fast_read_fscr_cpp(
-            file          = cand,
-            n_threads     = as.integer(threads),
-            show_progress = show_prog,
-            prog_label    = entry$label
+          list(
+            ok  = TRUE,
+            val = fast_read_fscr_cpp(
+              file          = cand,
+              n_threads     = as.integer(threads),
+              show_progress = show_prog,
+              prog_label    = entry$label
+            )
           ),
           error = function(e) {
             warning("Sidecar cache read failed ('", basename(cand),
                     "'); falling back to source RDS: ", conditionMessage(e), call. = FALSE)
-            NULL
+            list(ok = FALSE, val = NULL)
           }
         )
-        if (!is.null(obj_hit)) return(obj_hit)
+        if (isTRUE(obj_hit$ok)) return(obj_hit$val)
       }
     }
   }

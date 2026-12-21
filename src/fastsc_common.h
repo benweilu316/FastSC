@@ -271,10 +271,13 @@ private:
 };
 
 // Portable OpenMP thread count helper
+// Respects explicit per-call n_threads up to hardware logical cores (omp_get_num_procs),
+// so fastsc_set_threads(16L) sets the default without silently clamping explicit threads = 32L!
 inline int effective_threads(int n_threads) {
 #ifdef _OPENMP
-  int max_t = omp_get_max_threads();
-  return std::max(1, std::min(n_threads, max_t));
+  int hw_max = std::max(1, std::max(omp_get_num_procs(), omp_get_max_threads()));
+  if (n_threads <= 0) return std::max(1, omp_get_max_threads());
+  return std::max(1, std::min(n_threads, hw_max));
 #else
   (void)n_threads;
   return 1;
