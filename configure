@@ -48,6 +48,26 @@ else
   echo "FastSC configure: libzstd not found -> FSCR RDS using portable block-zlib"
 fi
 
+# 3. Linux GCC >= 14 ABI portability shim: avoid CXXABI_1.3.15 (__cxa_call_terminate)
+#    so FastSC.so loads cleanly even under older system/RStudio libstdc++.so.6
+cat > "${TMP_CPP}" <<'EOF'
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 14)
+#include <exception>
+extern "C" void* __cxa_begin_catch(void*) noexcept;
+extern "C" [[noreturn]] void __wrap___cxa_call_terminate(void* ue) noexcept {
+  __cxa_begin_catch(ue);
+  std::terminate();
+}
+int main() { return 0; }
+#else
+#error "not linux gcc >= 14"
+#endif
+EOF
+if ${CXX17} -std=c++17 ${CPPFLAGS} "${TMP_CPP}" ${LDFLAGS} -Wl,--wrap=__cxa_call_terminate -o "${TMP_BIN}" >/dev/null 2>&1; then
+  OPT_LIBS="${OPT_LIBS} -Wl,--wrap=__cxa_call_terminate"
+  echo "FastSC configure: Linux GCC >= 14 detected (enabled CXXABI_1.3.15 portability shim)"
+fi
+
 rm -f "${TMP_CPP}" "${TMP_BIN}"
 
 sed -e "s|@OPT_CXXFLAGS@|${OPT_CXXFLAGS}|g" \
