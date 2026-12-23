@@ -714,50 +714,23 @@ fastsc_activate <- function(targets = c("Read10X",
               factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
             })
           } else {
-            # Vectorized edge extraction for fork-safe C-igraph Leiden + C++ GroupSingletons
-            col_counts <- diff(g_mat@p)
-            jj <- rep.int(seq_len(n_cells), col_counts)
-            ii <- g_mat@i + 1L
-            ww <- g_mat@x
-            keep_e <- (ii < jj) & (ww > 0)
-            e_from <- ii[keep_e]
-            e_to   <- jj[keep_e]
-            e_wt   <- ww[keep_e]
-
-            g <- if (length(e_from) > 0L) {
-              igraph::graph_from_edgelist(cbind(e_from, e_to), directed = FALSE)
-            } else {
-              igraph::make_empty_graph(n = n_cells, directed = FALSE)
-            }
-            if (igraph::vcount(g) < n_cells) {
-              g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
-            }
-            if (length(e_wt) > 0L) igraph::E(g)$weight <- e_wt
-
-            # P1-25 fix: sequential fork-free execution avoids OpenMP + fork() deadlocks;
-            # C++ fast_group_singletons_cpp replaces O(S*E) R scanning with O(N+nnz) exact Seurat semantics
-            cl_fun <- function(r) {
-              set.seed(as.integer(random.seed))
-              raw_cl <- as.integer(igraph::membership(
-                igraph::cluster_leiden(g, objective_function = leiden_obj,
-                                       weights = if (length(e_wt) > 0L) igraph::E(g)$weight else NULL,
-                                       resolution = r, n_iterations = n_it)
-              )) - 1L
-              if (isTRUE(group.singletons)) {
-                raw_cl <- fast_group_singletons_cpp(
-                  snn_mat  = g_mat,
-                  clusters = as.integer(raw_cl),
-                  seed     = as.integer(random.seed),
-                  relabel  = TRUE
-                )
-              } else {
-                tb <- base::table(raw_cl)
-                ord_cl <- as.integer(names(tb))[base::order(as.integer(tb), decreasing = TRUE)]
-                raw_cl <- base::match(raw_cl, ord_cl) - 1L
-              }
+            # FastSC v4.0.0: Native C++17 OpenMP Shared-CSR Exact Traag (2019) Leiden
+            # Zero igraph edge-list overhead, fork-free multi-resolution parallelism,
+            # parallel disjoint-coarse-community refinement & aggregation,
+            # + built-in exact Seurat 5.4.0 GroupSingletons!
+            ld_res <- fast_leiden_cpp(
+              snn_mat            = g_mat,
+              resolutions        = res_vec,
+              objective_function = leiden_obj,
+              beta               = 0.01,
+              n_iterations       = n_it,
+              seed               = as.integer(random.seed),
+              group_singletons   = isTRUE(group.singletons),
+              n_threads          = th
+            )
+            cl_list <- lapply(ld_res$clusters, function(raw_cl) {
               factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
-            }
-            cl_list <- lapply(res_vec, cl_fun)
+            })
           }
 
           default_names <- paste0(use_graph, "_res.", resolution)
@@ -765,10 +738,20 @@ fastsc_activate <- function(targets = c("Read10X",
           if (length(use_names) != length(cl_list)) {
             use_names <- default_names
           }
+          md_cells <- rownames(object@meta.data)
+          same_order <- identical(md_cells, cells)
           for (k in seq_along(cl_list)) {
             f_col <- cl_list[[k]]
-            names(f_col) <- cells
-            object@meta.data[cells, use_names[k]] <- f_col
+            if (same_order) {
+              # Replace column wholesale so existing factor columns with fewer levels never yield NA!
+              object@meta.data[[use_names[k]]] <- f_col
+            } else {
+              full_col <- factor(rep.int(NA_character_, length(md_cells)), levels = levels(f_col))
+              idx_m <- base::match(cells, md_cells)
+              ok_m <- !is.na(idx_m)
+              if (any(ok_m)) full_col[idx_m[ok_m]] <- f_col[ok_m]
+              object@meta.data[[use_names[k]]] <- full_col
+            }
           }
           last_col <- use_names[length(use_names)]
           SeuratObject::Idents(object) <- object@meta.data[[last_col]]
@@ -885,32 +868,101 @@ fastsc_activate <- function(targets = c("Read10X",
                 n_threads       = th,
                 verbose         = FALSE
               )
+              # Clamp float32 HNSW cosine self-distance rounding noise (+/- 5.96e-8) to exact 0.0
+              knn$dist[knn$dist < 0] <- 0.0
+              self_mask <- knn$idx[, 1L] == seq_len(n_cells)
+              if (any(self_mask)) knn$dist[self_mask, 1L] <- 0.0
               nn_list <- list(idx = knn$idx, dist = knn$dist)
             }
+            if (any(nn_list$dist < 0)) nn_list$dist[nn_list$dist < 0] <- 0.0
+            self_mask0 <- nn_list$idx[, 1L] == seq_len(n_cells)
+            if (any(self_mask0)) nn_list$dist[self_mask0, 1L] <- 0.0
 
             if (!is.null(seed.use)) set.seed(as.integer(seed.use))
-            u_emb <- uwot::umap(
-              X                    = NULL,
-              nn_method            = nn_list,
-              n_neighbors          = k_use,
-              n_components         = as.integer(n.components),
-              n_epochs             = if (is.null(n.epochs)) NULL else as.integer(n.epochs),
-              learning_rate        = as.numeric(learning.rate),
-              min_dist             = as.numeric(min.dist),
-              spread               = as.numeric(spread),
-              set_op_mix_ratio     = as.numeric(set.op.mix.ratio),
-              local_connectivity   = as.numeric(local.connectivity),
-              repulsion_strength   = as.numeric(repulsion.strength),
-              negative_sample_rate = as.integer(negative.sample.rate),
-              a                    = a,
-              b                    = b,
-              approx_pow           = isTRUE(uwot.approx.pow),
-              n_threads            = th,
-              n_sgd_threads        = th,
-              fast_sgd             = TRUE,
-              batch                = TRUE,
-              verbose              = FALSE
+            spec_seed <- if (!is.null(seed.use)) as.integer(seed.use) else 42L
+            n_comp_i  <- as.integer(n.components)
+
+            # FastSC v4.0.0: OpenMP C++ exact fuzzy simplicial set + Thick-Restart Lanczos
+            # normalized Laplacian spectral init -> uwot::optimize_graph_layout()!
+            spec <- tryCatch(
+              fast_umap_spectral_init_cpp(
+                knn_idx            = nn_list$idx,
+                knn_dist           = nn_list$dist,
+                ndim               = n_comp_i,
+                set_op_mix_ratio   = as.numeric(set.op.mix.ratio),
+                local_connectivity = as.numeric(local.connectivity),
+                bandwidth          = 1.0,
+                tol                = 1e-5,
+                max_restarts       = 250L,
+                ncv                = 0L,
+                seed               = spec_seed,
+                n_threads          = th,
+                return_fgraph      = TRUE
+              ),
+              error = function(e) list(converged = FALSE)
             )
+
+            use_fast_spec <- isTRUE(spec$converged) &&
+              !is.null(spec$coords) &&
+              is.matrix(spec$coords) &&
+              !is.null(spec$fgraph) &&
+              all(diff(spec$fgraph@p) > 0L) &&
+              exists("optimize_graph_layout", envir = asNamespace("uwot"), inherits = FALSE)
+
+            if (use_fast_spec) {
+              max_abs <- max(abs(spec$coords))
+              init_mat <- if (is.finite(max_abs) && max_abs > 0) {
+                (spec$coords * (10.0 / max_abs)) +
+                  matrix(stats::rnorm(n = length(spec$coords), sd = 1e-4), ncol = ncol(spec$coords))
+              } else {
+                spec$coords
+              }
+              u_emb <- uwot::optimize_graph_layout(
+                graph                = spec$fgraph,
+                X                    = NULL,
+                n_components         = n_comp_i,
+                n_epochs             = if (is.null(n.epochs)) NULL else as.integer(n.epochs),
+                learning_rate        = as.numeric(learning.rate),
+                init                 = init_mat,
+                init_sdev            = NULL,
+                min_dist             = as.numeric(min.dist),
+                spread               = as.numeric(spread),
+                repulsion_strength   = as.numeric(repulsion.strength),
+                negative_sample_rate = as.integer(negative.sample.rate),
+                a                    = a,
+                b                    = b,
+                approx_pow           = isTRUE(uwot.approx.pow),
+                pcg_rand             = !isTRUE(uwot.sgd),
+                fast_sgd             = isTRUE(uwot.sgd),
+                n_sgd_threads        = th,
+                batch                = TRUE,
+                verbose              = FALSE
+              )
+            } else {
+              u_emb <- uwot::umap(
+                X                    = NULL,
+                nn_method            = nn_list,
+                n_neighbors          = k_use,
+                n_components         = n_comp_i,
+                n_epochs             = if (is.null(n.epochs)) NULL else as.integer(n.epochs),
+                learning_rate        = as.numeric(learning.rate),
+                min_dist             = as.numeric(min.dist),
+                spread               = as.numeric(spread),
+                set_op_mix_ratio     = as.numeric(set.op.mix.ratio),
+                local_connectivity   = as.numeric(local.connectivity),
+                repulsion_strength   = as.numeric(repulsion.strength),
+                negative_sample_rate = as.integer(negative.sample.rate),
+                a                    = a,
+                b                    = b,
+                approx_pow           = isTRUE(uwot.approx.pow),
+                pcg_rand             = !isTRUE(uwot.sgd),
+                fast_sgd             = isTRUE(uwot.sgd),
+                n_threads            = th,
+                n_sgd_threads        = th,
+                batch                = TRUE,
+                verbose              = FALSE
+              )
+            }
             use_key <- if (is.null(reduction.key)) {
               paste0(gsub("[^A-Za-z0-9]", "", reduction.name), "_")
             } else {

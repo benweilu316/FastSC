@@ -142,6 +142,9 @@ fastsc_integrate_cluster_umap <- function(obj,
     M = 16L, ef_construction = 200L, ef = 100L,
     n_threads = th, verbose = FALSE
   )
+  knn$dist[knn$dist < 0] <- 0.0
+  self_mask_c <- knn$idx[, 1L] == seq_len(n_cells)
+  if (any(self_mask_c)) knn$dist[self_mask_c, 1L] <- 0.0
   timings$knn_sec <- proc.time()[3] - t0
 
   # 3. Parallel C++ Exact Jaccard SNN Graph
@@ -197,55 +200,112 @@ fastsc_integrate_cluster_umap <- function(obj,
       merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
     })
   } else {
-    edges_mat <- base::cbind(snn$from, snn$to)
-    g <- if (nrow(edges_mat) > 0L) {
-      igraph::graph_from_edgelist(edges_mat, directed = FALSE)
-    } else {
-      igraph::make_empty_graph(n = n_cells, directed = FALSE)
-    }
-    if (igraph::vcount(g) < n_cells) g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
-    if (length(snn$weight) > 0L) igraph::E(g)$weight <- snn$weight
-
-    # P1-25 fix: sequential fork-free execution avoids OpenMP + fork() deadlocks/crashes
-    cl_fun <- function(r) {
-      set.seed(seed)
-      raw_cl <- as.integer(igraph::membership(
-        igraph::cluster_leiden(g, objective_function = "modularity",
-                               weights = if (length(snn$weight) > 0L) igraph::E(g)$weight else NULL,
-                               resolution = r, n_iterations = 2L)
-      )) - 1L
+    # FastSC v4.0.0: Native C++17 OpenMP Shared-CSR Exact Traag (2019) Leiden
+    # Zero dgCMatrix/igraph construction, fork-free multi-resolution parallelism,
+    # parallel disjoint-coarse-community refinement & aggregation!
+    ld_res <- fast_leiden_edgelist_cpp(
+      n_nodes            = as.integer(n_cells),
+      from1              = as.integer(snn$from),
+      to1                = as.integer(snn$to),
+      weight             = as.numeric(snn$weight),
+      resolutions        = as.numeric(resolutions),
+      objective_function = "modularity",
+      beta               = 0.01,
+      n_iterations       = 2L,
+      seed               = as.integer(seed),
+      group_singletons   = FALSE,
+      n_threads          = th,
+      show_progress      = show_prog
+    )
+    cl_list <- lapply(ld_res$clusters, function(raw_cl) {
       merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
-    }
-    cl_list <- lapply(resolutions, cl_fun)
+    })
   }
   names(cl_list) <- paste0("fast_", cluster_alg, "_res.", resolutions)
+  md_cells <- rownames(obj@meta.data)
+  same_order <- !is.null(cells_use) && identical(md_cells, cells_use)
   for (nm in names(cl_list)) {
     f_col <- factor(cl_list[[nm]])
-    if (!is.null(cells_use) && length(cells_use) == n_cells) {
-      names(f_col) <- cells_use
-      obj@meta.data[cells_use, nm] <- f_col
+    if (same_order) {
+      obj@meta.data[[nm]] <- f_col
+    } else if (!is.null(cells_use) && length(cells_use) == n_cells) {
+      full_col <- factor(rep.int(NA_character_, length(md_cells)), levels = levels(f_col))
+      idx_m <- base::match(cells_use, md_cells)
+      ok_m <- !is.na(idx_m)
+      if (any(ok_m)) full_col[idx_m[ok_m]] <- f_col[ok_m]
+      obj@meta.data[[nm]] <- full_col
     } else {
       obj@meta.data[[nm]] <- f_col
     }
   }
   timings$cluster_sec <- proc.time()[3] - t0
 
-  # 5. Parallel uwot UMAP reusing precomputed HNSW KNN
+  # 5. FastSC v4.0.0: OpenMP C++ Fuzzy Graph + Exact Thick-Restart Lanczos Spectral Init
+  #    + upstream uwot::optimize_graph_layout() (exact Batch Adam SGD, 3.5x-4.5x faster!)
   if (isTRUE(do_umap)) {
     t0 <- proc.time()[3]
     set.seed(seed)
-    u_emb <- uwot::umap(
-      X = NULL,
-      nn_method = list(idx = knn$idx, dist = knn$dist),
-      n_neighbors = k_use,
-      n_components = 2L,
-      n_epochs = as.integer(umap_epochs),
-      n_threads = th,
-      n_sgd_threads = th,
-      fast_sgd = TRUE,
-      batch = TRUE,
-      verbose = FALSE
+    spec <- tryCatch(
+      fast_umap_spectral_init_cpp(
+        knn_idx            = knn$idx,
+        knn_dist           = knn$dist,
+        ndim               = 2L,
+        set_op_mix_ratio   = 1.0,
+        local_connectivity = 1.0,
+        bandwidth          = 1.0,
+        tol                = 1e-5,
+        max_restarts       = 250L,
+        ncv                = 0L,
+        seed               = as.integer(seed),
+        n_threads          = th,
+        return_fgraph      = TRUE
+      ),
+      error = function(e) list(converged = FALSE)
     )
+    use_fast_spec <- isTRUE(spec$converged) &&
+      !is.null(spec$coords) &&
+      is.matrix(spec$coords) &&
+      !is.null(spec$fgraph) &&
+      all(diff(spec$fgraph@p) > 0L) &&
+      exists("optimize_graph_layout", envir = asNamespace("uwot"), inherits = FALSE)
+
+    if (use_fast_spec) {
+      # Exact uwot:::scale_and_jitter(coords, max_coord = 10, sd = 1e-4)
+      max_abs <- max(abs(spec$coords))
+      init_mat <- if (is.finite(max_abs) && max_abs > 0) {
+        (spec$coords * (10.0 / max_abs)) +
+          matrix(stats::rnorm(n = length(spec$coords), sd = 1e-4), ncol = ncol(spec$coords))
+      } else {
+        spec$coords
+      }
+      u_emb <- uwot::optimize_graph_layout(
+        graph         = spec$fgraph,
+        X             = NULL,
+        n_components  = 2L,
+        n_epochs      = as.integer(umap_epochs),
+        init          = init_mat,
+        init_sdev     = NULL,
+        min_dist      = 0.01,
+        spread        = 1.0,
+        n_sgd_threads = th,
+        fast_sgd      = TRUE,
+        batch         = TRUE,
+        verbose       = FALSE
+      )
+    } else {
+      u_emb <- uwot::umap(
+        X = NULL,
+        nn_method = list(idx = knn$idx, dist = knn$dist),
+        n_neighbors = k_use,
+        n_components = 2L,
+        n_epochs = as.integer(umap_epochs),
+        n_threads = th,
+        n_sgd_threads = th,
+        fast_sgd = TRUE,
+        batch = TRUE,
+        verbose = FALSE
+      )
+    }
     base::rownames(u_emb) <- cells_use
     base::colnames(u_emb) <- c("UMAP_1", "UMAP_2")
     obj[["umap"]] <- SeuratObject::CreateDimReducObject(

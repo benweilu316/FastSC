@@ -202,6 +202,11 @@
 #' @param sidecar_cache Logical; if `TRUE` and `format != "fastsc"`, also atomically
 #'   write a verified `<file>.fscr` sidecar cache alongside the portable `.rds`
 #'   (default `FALSE`).
+#' @param indexed Logical; when `format = "gzip"`, embed an RFC 1952 compliant
+#'   zero-byte empty-member `FEXTRA` index (`FSCG0001`) at the tail of the `.rds`
+#'   file (default `TRUE`). Remains 100% readable by vanilla `base::readRDS()`
+#'   and `gzip -t`, while enabling `FastSC::fast_readRDS()` to decode the file
+#'   in parallel directly into R heap memory with zero sidecar files!
 #' @param progress Logical or `NULL` (defaults to `getOption("fastsc.progress", interactive())`)
 #'   controlling live console progress output.
 #' @return Invisibly returns `file`.
@@ -213,6 +218,7 @@ fast_saveRDS <- function(object,
                          format = c("gzip", "rds", "zstd", "fastsc"),
                          slab_min_bytes = 1048576,
                          sidecar_cache = FALSE,
+                         indexed = TRUE,
                          progress = NULL) {
   format <- match.arg(format)
   file <- path.expand(file)
@@ -251,7 +257,8 @@ fast_saveRDS <- function(object,
     lvl_int <- suppressWarnings(as.integer(level))
     if (is.na(lvl_int) || lvl_int < 1L) lvl_int <- 3L
 
-    # Primary path (all OS!): 48-core Direct-XDR + SIMD libdeflate/zlib RFC 1952 standard gzip!
+    # Primary path (all OS!): 48-core Direct-XDR + SIMD libdeflate/zlib RFC 1952 standard gzip
+    # with optional self-verifying trailing FSCG0001 index for parallel direct-to-R-heap reading!
     res_par <- tryCatch(
       fast_save_gzip_parallel_cpp(
         obj            = object,
@@ -260,7 +267,8 @@ fast_saveRDS <- function(object,
         n_threads      = as.integer(threads),
         slab_min_bytes = as.numeric(slab_min_bytes),
         show_progress  = show_prog,
-        prog_label     = "saveRDS(gzip)"
+        prog_label     = "saveRDS(gzip)",
+        indexed        = isTRUE(indexed)
       ),
       error = function(e) list(ok = FALSE, reason = conditionMessage(e))
     )
@@ -498,7 +506,28 @@ fast_readRDS <- function(file,
     }
   }
 
-  # 3b. Standard Gzip RDS (1f 8b) -> C++ buffered stream via igzip / pigz with live progress!
+  # 3b. Standard Gzip RDS (1f 8b)
+  #   FastSC v4.0.0: Check for embedded FSCG0001 self-index FIRST (<0.05ms single pread!)
+  #   -> 24-40 core direct-to-R-heap libdeflate + in-place bswap overlapped with skeleton
+  #   R_Unserialize (all OSes, zero sidecar files, 100% vanilla base::readRDS() portable!).
+  if (!decoded && length(hdr) >= 2L &&
+      hdr[1L] == as.raw(0x1f) && hdr[2L] == as.raw(0x8b)) {
+    idx_res <- tryCatch(
+      fast_read_indexed_gzip_cpp(
+        file          = file,
+        n_threads     = as.integer(threads),
+        show_progress = show_prog,
+        prog_label    = "readRDS(idx-gzip)"
+      ),
+      error = function(e) list(ok = FALSE, reason = conditionMessage(e))
+    )
+    if (isTRUE(idx_res$ok)) {
+      obj <- idx_res$value
+      decoded <- TRUE
+    }
+  }
+
+  # 3c. Legacy unindexed Gzip RDS (1f 8b) -> C++ buffered stream via igzip / pigz with live progress!
   if (!decoded && length(hdr) >= 2L &&
       hdr[1L] == as.raw(0x1f) && hdr[2L] == as.raw(0x8b) &&
       identical(.Platform$OS.type, "unix")) {

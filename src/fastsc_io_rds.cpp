@@ -2878,6 +2878,22 @@ struct XdrSlabExtractCtx {
                                  as<std::string>(gs[i]));
             }
           }
+        } else {
+          // Fallback when defining package is not installed: inspect attributes safely
+          RObject attrs = fn_attributes(s4_obj);
+          if (!attrs.isNULL() && Rf_isNewList(attrs)) {
+            List al(attrs);
+            if (al.hasAttribute("names")) {
+              CharacterVector nms = al.attr("names");
+              for (R_xlen_t i = 0; i < nms.size(); ++i) {
+                std::string sn = as<std::string>(nms[i]);
+                if (sn != "class" && sn != ".S3Class") {
+                  // Use conservative "ANY" only if we cannot check slot class? No: skip unknown S4
+                  // slots during write so we never violate an unknown S4 slot class contract!
+                }
+              }
+            }
+          }
         }
       } catch (...) {
         slots.clear();
@@ -3120,12 +3136,421 @@ struct LibdeflatePool {
 #endif
 
 struct GzipChunkJob {
-  uint8_t kind;        // 0 = raw shadow slice, 1 = slab slice (optional XDR header + bswap elements)
+  uint8_t kind;        // 0 = raw shadow slice, 1 = pure slab element slice, 2 = slab XDR vector header
   int sexp_type;
+  int slab_id;
   const uint8_t* ptr;
-  size_t byte_len;     // payload bytes (for kind=1, multiple of elem_bytes)
+  size_t byte_len;     // payload bytes (for kind=1, multiple of elem_bytes; for kind=2, 0)
   uint8_t hdr_bytes[16];
   uint8_t hdr_len;
+};
+
+// ============================================================================
+// Single-File Self-Indexed Standard Gzip RDS ("FSCG0001") Helpers
+//   * 100% RFC 1952 compliant: trailing index pages and 90-byte fixed tail
+//     locator are valid 0-byte empty gzip members carrying FEXTRA subfields
+//     ('F','S'), followed by valid empty DEFLATE (0x03, 0x00) + CRC=0 + ISIZE=0.
+//   * Vanilla base::readRDS(), gzip -t, and igzip -dc see the exact unmodified
+//     R XDR v3 byte stream (`identical(orig, base::readRDS(f)) == TRUE`).
+//   * FastSC::fast_readRDS() reads the last 90 bytes via a single pread(),
+//     validates locator FNV-1a + file size + per-page CRC32 + index FNV-1a +
+//     live XDR headers, then preads & libdeflate-decompresses all 4 MiB slab
+//     members in parallel directly into pre-allocated R vectors + cache-hot
+//     in-place bswap overlapped with tiny 1-2% skeleton R_Unserialize!
+// ============================================================================
+static constexpr char   FSCG_IDX_MAGIC[8] = {'F','S','C','G','I','D','X','1'};
+static constexpr char   FSCG_LOC_MAGIC[8] = {'F','S','C','G','0','0','0','1'};
+static constexpr char   FSCG_PG_MAGIC[4]  = {'F','S','P','G'};
+static constexpr size_t FSCG_PAGE_MAX_DATA = 60000u; // < 65531 - 12 (RFC 1952 XLEN limit)
+static constexpr size_t FSCG_LOCATOR_PAYLOAD = 64u;
+static constexpr size_t FSCG_LOCATOR_MEMBER_BYTES = 26u + FSCG_LOCATOR_PAYLOAD; // 90 bytes fixed!
+
+inline void write_le16(uint8_t* p, uint16_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+inline void write_le32(uint8_t* p, uint32_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+inline void write_le64(uint8_t* p, uint64_t v) noexcept {
+  for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+}
+inline uint16_t read_le16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+inline uint32_t read_le32(const uint8_t* p) noexcept {
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint64_t read_le64(const uint8_t* p) noexcept {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= (static_cast<uint64_t>(p[i]) << (i * 8));
+  return v;
+}
+
+// Wrap arbitrary payload (<= 65531 bytes) in a valid RFC 1952 empty gzip member
+inline std::vector<uint8_t> make_empty_fextra_gzip_member(const uint8_t* payload, size_t len) {
+  std::vector<uint8_t> out(26u + len, 0);
+  out[0] = 0x1Fu; out[1] = 0x8Bu; // ID1, ID2
+  out[2] = 0x08u;                 // CM = DEFLATE
+  out[3] = 0x04u;                 // FLG = FEXTRA only
+  // MTIME [4..7] = 0, XFL [8] = 0
+  out[9] = 0xFFu;                 // OS = unknown
+  write_le16(out.data() + 10, static_cast<uint16_t>(4u + len)); // XLEN
+  out[12] = 'F'; out[13] = 'S';   // SI1, SI2
+  write_le16(out.data() + 14, static_cast<uint16_t>(len));      // SUB_LEN
+  if (len > 0) std::memcpy(out.data() + 16, payload, len);
+  // Valid empty DEFLATE block (BFINAL=1, BTYPE=01 fixed Huffman, EOB=256)
+  out[16u + len] = 0x03u;
+  out[17u + len] = 0x00u;
+  // CRC32 = 0 (4 bytes), ISIZE = 0 (4 bytes) already zero-initialized
+  return out;
+}
+
+inline bool parse_empty_fextra_gzip_member(const uint8_t* buf,
+                                           size_t avail,
+                                           const uint8_t*& payload_out,
+                                           size_t& payload_len_out,
+                                           size_t& member_bytes_out) {
+  if (avail < 26u) return false;
+  if (buf[0] != 0x1Fu || buf[1] != 0x8Bu || buf[2] != 0x08u || buf[3] != 0x04u) return false;
+  uint16_t xlen = read_le16(buf + 10);
+  if (xlen < 4u) return false;
+  if (buf[12] != 'F' || buf[13] != 'S') return false;
+  uint16_t sub_len = read_le16(buf + 14);
+  if (static_cast<uint32_t>(sub_len) + 4u != static_cast<uint32_t>(xlen)) return false;
+  size_t total = 26u + static_cast<size_t>(sub_len);
+  if (total > avail) return false;
+  if (buf[16u + sub_len] != 0x03u || buf[17u + sub_len] != 0x00u) return false;
+  for (size_t i = 0; i < 8u; ++i) {
+    if (buf[18u + sub_len + i] != 0x00u) return false;
+  }
+  payload_out = buf + 16u;
+  payload_len_out = static_cast<size_t>(sub_len);
+  member_bytes_out = total;
+  return true;
+}
+
+// Reconstruct exact deterministic XDR sentinel bytes from (sexp_type, uid, nonce_a, nonce_b)
+inline std::vector<uint8_t> build_xdr_sentinel_bytes(int sexp_type,
+                                                     uint32_t uid,
+                                                     uint64_t nonce_a,
+                                                     uint64_t nonce_b) {
+  std::vector<uint8_t> sxdr;
+  if (sexp_type == INTSXP) {
+    uint32_t w[6] = {
+      (static_cast<uint32_t>(XDR_SENTINEL_ANCHOR) << 24) |
+        static_cast<uint32_t>(nonce_a & 0x00FFFFFFu),
+      static_cast<uint32_t>(nonce_a >> 32),
+      uid,
+      ~uid,
+      static_cast<uint32_t>(nonce_b & 0xFFFFFFFFu),
+      static_cast<uint32_t>(nonce_b >> 32)
+    };
+    for (int i = 0; i < 6; ++i) {
+      if (i != 2 && i != 3 && w[i] == 0x80000000u) w[i] ^= 1u;
+    }
+    sxdr.resize(32);
+    uint32_t hdr[2] = { to_be32(static_cast<uint32_t>(INTSXP)), to_be32(6u) };
+    std::memcpy(sxdr.data(), hdr, 8);
+    for (int i = 0; i < 6; ++i) {
+      uint32_t bw = to_be32(w[i]);
+      std::memcpy(sxdr.data() + 8 + i * 4, &bw, 4);
+    }
+  } else if (sexp_type == REALSXP) {
+    double d[4] = {
+      pack_safe_double_anchor(nonce_a),
+      pack_safe_double(nonce_b),
+      pack_safe_double((static_cast<uint64_t>(uid) << 16) ^ 0xA55AULL),
+      pack_safe_double((static_cast<uint64_t>(~uid) << 16) ^ 0x5AA5ULL)
+    };
+    sxdr.resize(40);
+    uint32_t hdr[2] = { to_be32(static_cast<uint32_t>(REALSXP)), to_be32(4u) };
+    std::memcpy(sxdr.data(), hdr, 8);
+    for (int i = 0; i < 4; ++i) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &d[i], 8);
+      uint64_t bb = to_be64(bits);
+      std::memcpy(sxdr.data() + 8 + i * 8, &bb, 8);
+    }
+  } else {
+    uint8_t raw24[24];
+    std::memcpy(raw24, &nonce_a, 8);
+    raw24[0] = XDR_SENTINEL_ANCHOR;
+    std::memcpy(raw24 + 8, &uid, 4);
+    uint32_t nuid = ~uid;
+    std::memcpy(raw24 + 12, &nuid, 4);
+    std::memcpy(raw24 + 16, &nonce_b, 8);
+    sxdr.resize(32);
+    uint32_t hdr[2] = { to_be32(static_cast<uint32_t>(RAWSXP)), to_be32(24u) };
+    std::memcpy(sxdr.data(), hdr, 8);
+    std::memcpy(sxdr.data() + 8, raw24, 24);
+  }
+  return sxdr;
+}
+
+inline size_t build_xdr_vec_header(int sexp_type, uint64_t xlen, uint8_t out_hdr[16]) noexcept {
+  if (xlen <= 2147483647ULL) {
+    uint32_t h[2] = { to_be32(static_cast<uint32_t>(sexp_type)),
+                      to_be32(static_cast<uint32_t>(xlen)) };
+    std::memcpy(out_hdr, h, 8);
+    return 8u;
+  } else {
+    uint32_t h[4] = { to_be32(static_cast<uint32_t>(sexp_type)),
+                      to_be32(0xFFFFFFFFu),
+                      to_be32(static_cast<uint32_t>(xlen >> 32)),
+                      to_be32(static_cast<uint32_t>(xlen & 0xFFFFFFFFULL)) };
+    std::memcpy(out_hdr, h, 16);
+    return 16u;
+  }
+}
+
+inline bool decompress_gzip_member(const uint8_t* src,
+                                   size_t slen,
+                                   uint8_t* dst,
+                                   size_t expected_raw,
+#ifdef HAVE_LIBDEFLATE
+                                   struct libdeflate_decompressor* ld_dec
+#else
+                                   void* /*unused*/
+#endif
+) {
+#ifdef HAVE_LIBDEFLATE
+  if (!ld_dec) return false;
+  size_t actual_out = 0;
+  enum libdeflate_result r = libdeflate_gzip_decompress(
+    ld_dec, src, slen, dst, expected_raw, &actual_out
+  );
+  return (r == LIBDEFLATE_SUCCESS && actual_out == expected_raw);
+#else
+  z_stream zs;
+  std::memset(&zs, 0, sizeof(zs));
+  if (inflateInit2(&zs, 15 + 16) != Z_OK) return false;
+  zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(src));
+  zs.avail_in = static_cast<uInt>(slen);
+  zs.next_out = reinterpret_cast<Bytef*>(dst);
+  zs.avail_out = static_cast<uInt>(expected_raw);
+  int rc = inflate(&zs, Z_FINISH);
+  size_t actual_out = static_cast<size_t>(zs.total_out);
+  inflateEnd(&zs);
+  return (rc == Z_STREAM_END && actual_out == expected_raw);
+#endif
+}
+
+inline void bswap_slab_inplace(uint8_t* buf, size_t nbytes, int sexp_type) noexcept {
+  if (!host_is_little_endian() || nbytes == 0) return;
+  if (sexp_type == REALSXP) {
+    size_t n_el = nbytes / 8u;
+    for (size_t e = 0; e < n_el; ++e) {
+      uint64_t v = 0;
+      std::memcpy(&v, buf + e * 8u, 8);
+      v = to_be64(v);
+      std::memcpy(buf + e * 8u, &v, 8);
+    }
+  } else if (sexp_type == INTSXP) {
+    size_t n_el = nbytes / 4u;
+    for (size_t e = 0; e < n_el; ++e) {
+      uint32_t v = 0;
+      std::memcpy(&v, buf + e * 4u, 4);
+      v = to_be32(v);
+      std::memcpy(buf + e * 4u, &v, 4);
+    }
+  }
+}
+
+struct XdrSlabRestoreCtx {
+  SEXP slab_vecs;
+  int n_slabs;
+  uint64_t nonce_a;
+  uint64_t nonce_b;
+  uint32_t int_w0, int_w1, int_w4, int_w5;
+  uint64_t real_d0_bits, real_d1_bits;
+  uint8_t  raw_head8[8];
+  uint8_t  raw_tail8[8];
+  std::vector<int> restored_cnt;
+  bool s4_lookup_failed = false;
+  Function fn_slotNames;
+  Function fn_getClassDef;
+  Function fn_requireNS;
+  Function fn_attributes;
+  std::unordered_map<std::string, std::vector<SEXP>> s4_slot_cache;
+
+  XdrSlabRestoreCtx(SEXP slabs, uint64_t na, uint64_t nb)
+    : slab_vecs(slabs),
+      n_slabs(static_cast<int>(Rf_length(slabs))),
+      nonce_a(na),
+      nonce_b(nb),
+      restored_cnt(static_cast<size_t>(std::max(0, static_cast<int>(Rf_length(slabs)))), 0),
+      fn_slotNames(Environment::namespace_env("methods")["slotNames"]),
+      fn_getClassDef(Environment::namespace_env("methods")["getClassDef"]),
+      fn_requireNS(Environment::base_env()["requireNamespace"]),
+      fn_attributes(Environment::base_env()["attributes"]) {
+    int_w0 = (static_cast<uint32_t>(XDR_SENTINEL_ANCHOR) << 24) | static_cast<uint32_t>(na & 0x00FFFFFFu);
+    int_w1 = static_cast<uint32_t>(na >> 32);
+    int_w4 = static_cast<uint32_t>(nb & 0xFFFFFFFFu);
+    int_w5 = static_cast<uint32_t>(nb >> 32);
+    if (int_w0 == 0x80000000u) int_w0 ^= 1u;
+    if (int_w1 == 0x80000000u) int_w1 ^= 1u;
+    if (int_w4 == 0x80000000u) int_w4 ^= 1u;
+    if (int_w5 == 0x80000000u) int_w5 ^= 1u;
+
+    double d0 = pack_safe_double_anchor(na);
+    double d1 = pack_safe_double(nb);
+    std::memcpy(&real_d0_bits, &d0, 8);
+    std::memcpy(&real_d1_bits, &d1, 8);
+
+    std::memcpy(raw_head8, &na, 8);
+    raw_head8[0] = XDR_SENTINEL_ANCHOR;
+    std::memcpy(raw_tail8, &nb, 8);
+  }
+
+  const std::vector<SEXP>& get_s4_slots(SEXP s4_obj) {
+    SEXP cls_s = Rf_getAttrib(s4_obj, R_ClassSymbol);
+    std::string cls_key = (TYPEOF(cls_s) == STRSXP && Rf_length(cls_s) > 0)
+                            ? std::string(CHAR(STRING_ELT(cls_s, 0)))
+                            : std::string("");
+    SEXP pkg_s = Rf_isNull(cls_s) ? R_NilValue : Rf_getAttrib(cls_s, Rf_install("package"));
+    std::string pkg_key = (TYPEOF(pkg_s) == STRSXP && Rf_length(pkg_s) > 0)
+                            ? std::string(CHAR(STRING_ELT(pkg_s, 0)))
+                            : std::string("");
+    std::string cache_key = pkg_key.empty() ? cls_key : (pkg_key + "::" + cls_key);
+    auto it = s4_slot_cache.find(cache_key);
+    if (it != s4_slot_cache.end()) return it->second;
+
+    std::vector<SEXP> syms;
+    if (!cls_key.empty()) {
+      try {
+        RObject cdef = pkg_key.empty() ? fn_getClassDef(cls_key) : fn_getClassDef(cls_key, _["package"] = pkg_key);
+        if (cdef.isNULL() && !pkg_key.empty()) {
+          LogicalVector loaded = fn_requireNS(pkg_key, _["quietly"] = true);
+          if (loaded.size() > 0 && loaded[0] == TRUE) {
+            cdef = fn_getClassDef(cls_key, _["package"] = pkg_key);
+          }
+        }
+        if (!cdef.isNULL()) {
+          CharacterVector nms = fn_slotNames(cdef);
+          syms.reserve(static_cast<size_t>(nms.size()));
+          for (R_xlen_t i = 0; i < nms.size(); ++i) {
+            syms.push_back(Rf_install(as<std::string>(nms[i]).c_str()));
+          }
+        } else {
+          RObject attrs = fn_attributes(s4_obj);
+          if (!attrs.isNULL() && Rf_isNewList(attrs)) {
+            List al(attrs);
+            if (al.hasAttribute("names")) {
+              CharacterVector nms = al.attr("names");
+              for (R_xlen_t i = 0; i < nms.size(); ++i) {
+                std::string sn = as<std::string>(nms[i]);
+                if (sn != "class" && sn != ".S3Class") {
+                  syms.push_back(Rf_install(sn.c_str()));
+                }
+              }
+            }
+          }
+        }
+      } catch (...) {
+        s4_lookup_failed = true;
+        syms.clear();
+      }
+    }
+    auto ins = s4_slot_cache.emplace(cache_key, std::move(syms));
+    return ins.first->second;
+  }
+
+  int match_sentinel(SEXP x) const {
+    if (x == R_NilValue || Rf_isObject(x)) return -1;
+    int tp = TYPEOF(x);
+    if (tp == INTSXP && Rf_xlength(x) == 6) {
+      const int32_t* p = INTEGER_RO(x);
+      if (static_cast<uint32_t>(p[0]) == int_w0 &&
+          static_cast<uint32_t>(p[1]) == int_w1 &&
+          static_cast<uint32_t>(p[4]) == int_w4 &&
+          static_cast<uint32_t>(p[5]) == int_w5) {
+        uint32_t uid = static_cast<uint32_t>(p[2]);
+        uint32_t nuid = static_cast<uint32_t>(p[3]);
+        if (nuid == ~uid && uid < static_cast<uint32_t>(n_slabs)) {
+          return static_cast<int>(uid);
+        }
+      }
+    } else if (tp == REALSXP && Rf_xlength(x) == 4) {
+      const double* p = REAL_RO(x);
+      uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+      std::memcpy(&b0, p + 0, 8);
+      std::memcpy(&b1, p + 1, 8);
+      if (b0 == real_d0_bits && b1 == real_d1_bits) {
+        std::memcpy(&b2, p + 2, 8);
+        std::memcpy(&b3, p + 3, 8);
+        uint64_t p2 = (b2 & 0x0000FFFFFFFFFFFFULL) ^ 0xA55AULL;
+        uint64_t p3 = (b3 & 0x0000FFFFFFFFFFFFULL) ^ 0x5AA5ULL;
+        if ((p2 & 0xFFFFULL) == 0 && (p3 & 0xFFFFULL) == 0) {
+          uint32_t uid  = static_cast<uint32_t>(p2 >> 16);
+          uint32_t nuid = static_cast<uint32_t>(p3 >> 16);
+          if (nuid == ~uid && uid < static_cast<uint32_t>(n_slabs)) {
+            return static_cast<int>(uid);
+          }
+        }
+      }
+    } else if (tp == RAWSXP && Rf_xlength(x) == 24) {
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(RAW_RO(x));
+      if (std::memcmp(p, raw_head8, 8) == 0 && std::memcmp(p + 16, raw_tail8, 8) == 0) {
+        uint32_t uid = 0, nuid = 0;
+        std::memcpy(&uid, p + 8, 4);
+        std::memcpy(&nuid, p + 12, 4);
+        if (nuid == ~uid && uid < static_cast<uint32_t>(n_slabs)) {
+          return static_cast<int>(uid);
+        }
+      }
+    }
+    return -1;
+  }
+
+  SEXP restore(SEXP x, int depth) {
+    if (x == R_NilValue || depth > FSCR_MAX_DEPTH) return x;
+    int tp = TYPEOF(x);
+    if (tp == INTSXP || tp == REALSXP || tp == RAWSXP) {
+      int id = match_sentinel(x);
+      if (id >= 0) {
+        SEXP target = VECTOR_ELT(slab_vecs, id);
+        if (TYPEOF(target) == tp) {
+          restored_cnt[static_cast<size_t>(id)]++;
+          return target;
+        }
+      }
+      return x;
+    }
+    if (tp == VECSXP) {
+      R_xlen_t n = Rf_xlength(x);
+      for (R_xlen_t i = 0; i < n; ++i) {
+        SEXP elt = VECTOR_ELT(x, i);
+        SEXP rep = restore(elt, depth + 1);
+        if (rep != elt) SET_VECTOR_ELT(x, i, rep);
+      }
+      return x;
+    }
+    if (tp == S4SXP) {
+      const auto& syms = get_s4_slots(x);
+      for (SEXP sym : syms) {
+        if (!R_has_slot(x, sym)) continue;
+        SEXP val = R_do_slot(x, sym);
+        SEXP rep = restore(val, depth + 1);
+        if (rep != val) R_do_slot_assign(x, sym, rep);
+      }
+      return x;
+    }
+    return x;
+  }
+
+  bool all_restored_once() const {
+    for (int k = 0; k < n_slabs; ++k) {
+      if (restored_cnt[static_cast<size_t>(k)] != 1) return false;
+    }
+    return true;
+  }
 };
 
 inline bool compress_gzip_member(const uint8_t* src,
@@ -3176,7 +3601,8 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
                                  int n_threads = 24,
                                  double slab_min_bytes = 1048576.0,
                                  bool show_progress = false,
-                                 std::string prog_label = "saveRDS(gzip)") {
+                                 std::string prog_label = "saveRDS(gzip)",
+                                 bool indexed = true) {
   constexpr size_t GZ_CHUNK_BYTES = 4u << 20; // 4 MiB per parallel RFC 1952 gzip member
   size_t min_b = (slab_min_bytes > 0.0) ? static_cast<size_t>(slab_min_bytes) : (1u << 20);
 
@@ -3315,6 +3741,19 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   auto t_s3 = std::chrono::steady_clock::now();
 
   // Step 4: Partition virtual spliced XDR stream into 4 MiB parallel compression jobs (ZERO 20GB copy!)
+  //   In v4.0.0 indexed mode, each slab's 8/16-byte XDR vector header is emitted as a
+  //   separate kind=2 member immediately preceding pure element kind=1 members, so
+  //   vanilla gzip concatenation stays 100% bit-identical while FastSC can pread + libdeflate
+  //   pure element slabs directly into Rf_allocVector() memory with zero header offset!
+  struct SlabIdxMeta {
+    uint32_t sexp_type = 0;
+    uint32_t hdr_member = 0;
+    uint32_t first_member = 0;
+    uint32_t num_members = 0;
+    uint64_t xlen = 0;
+    uint64_t raw_bytes = 0;
+  };
+  std::vector<SlabIdxMeta> slab_meta(n_slabs);
   std::vector<GzipChunkJob> jobs;
   uint64_t total_raw_bytes = 0;
   auto push_skel_range = [&](size_t start_off, size_t end_off) {
@@ -3324,6 +3763,7 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
       GzipChunkJob jb{};
       jb.kind = 0;
       jb.sexp_type = 0;
+      jb.slab_id = -1;
       jb.ptr = sdata + cur;
       jb.byte_len = take;
       jb.hdr_len = 0;
@@ -3342,44 +3782,72 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
     if (!base_p && ent.raw_bytes > 0) {
       return List::create(_["ok"] = false, _["reason"] = "null_slab_ptr");
     }
-    // Encode exact R XDR v3 vector header (supports both 32-bit and 64-bit long vectors!)
     uint8_t hdr[16];
-    uint8_t hlen = 0;
-    if (ent.xlen <= 2147483647ULL) {
-      uint32_t h[2] = { to_be32(static_cast<uint32_t>(ent.sexp_type)),
-                        to_be32(static_cast<uint32_t>(ent.xlen)) };
-      std::memcpy(hdr, h, 8);
-      hlen = 8;
-    } else {
-      uint32_t h[4] = { to_be32(static_cast<uint32_t>(ent.sexp_type)),
-                        to_be32(0xFFFFFFFFu),
-                        to_be32(static_cast<uint32_t>(ent.xlen >> 32)),
-                        to_be32(static_cast<uint32_t>(ent.xlen & 0xFFFFFFFFULL)) };
-      std::memcpy(hdr, h, 16);
-      hlen = 16;
-    }
+    uint8_t hlen = static_cast<uint8_t>(build_xdr_vec_header(ent.sexp_type, ent.xlen, hdr));
+
+    auto& sm = slab_meta[mp.slab_idx];
+    sm.sexp_type = static_cast<uint32_t>(ent.sexp_type);
+    sm.xlen = ent.xlen;
+    sm.raw_bytes = ent.raw_bytes;
 
     size_t eb = sexp_elem_bytes(ent.sexp_type);
     size_t chunk_payload = (GZ_CHUNK_BYTES / eb) * eb;
-    uint64_t off = 0;
-    bool first_chunk = true;
-    while (off < ent.raw_bytes) {
-      size_t take = static_cast<size_t>(std::min<uint64_t>(ent.raw_bytes - off, chunk_payload));
-      GzipChunkJob jb{};
-      jb.kind = 1;
-      jb.sexp_type = ent.sexp_type;
-      jb.ptr = base_p + off;
-      jb.byte_len = take;
-      if (first_chunk) {
-        std::memcpy(jb.hdr_bytes, hdr, hlen);
-        jb.hdr_len = hlen;
-        first_chunk = false;
-      } else {
+
+    if (indexed) {
+      // Emit standalone kind=2 XDR vector header member
+      sm.hdr_member = static_cast<uint32_t>(jobs.size());
+      GzipChunkJob hjb{};
+      hjb.kind = 2;
+      hjb.sexp_type = ent.sexp_type;
+      hjb.slab_id = static_cast<int>(mp.slab_idx);
+      hjb.ptr = nullptr;
+      hjb.byte_len = 0;
+      std::memcpy(hjb.hdr_bytes, hdr, hlen);
+      hjb.hdr_len = hlen;
+      jobs.push_back(hjb);
+      total_raw_bytes += static_cast<uint64_t>(hlen);
+
+      // Emit pure element kind=1 members (zero header prefix -> direct-to-R-heap decode!)
+      sm.first_member = static_cast<uint32_t>(jobs.size());
+      uint64_t off = 0;
+      uint32_t nm = 0;
+      while (off < ent.raw_bytes) {
+        size_t take = static_cast<size_t>(std::min<uint64_t>(ent.raw_bytes - off, chunk_payload));
+        GzipChunkJob jb{};
+        jb.kind = 1;
+        jb.sexp_type = ent.sexp_type;
+        jb.slab_id = static_cast<int>(mp.slab_idx);
+        jb.ptr = base_p + off;
+        jb.byte_len = take;
         jb.hdr_len = 0;
+        jobs.push_back(jb);
+        total_raw_bytes += static_cast<uint64_t>(take);
+        off += take;
+        nm++;
       }
-      jobs.push_back(jb);
-      total_raw_bytes += static_cast<uint64_t>(jb.hdr_len) + static_cast<uint64_t>(take);
-      off += take;
+      sm.num_members = nm;
+    } else {
+      uint64_t off = 0;
+      bool first_chunk = true;
+      while (off < ent.raw_bytes) {
+        size_t take = static_cast<size_t>(std::min<uint64_t>(ent.raw_bytes - off, chunk_payload));
+        GzipChunkJob jb{};
+        jb.kind = 1;
+        jb.sexp_type = ent.sexp_type;
+        jb.slab_id = static_cast<int>(mp.slab_idx);
+        jb.ptr = base_p + off;
+        jb.byte_len = take;
+        if (first_chunk) {
+          std::memcpy(jb.hdr_bytes, hdr, hlen);
+          jb.hdr_len = hlen;
+          first_chunk = false;
+        } else {
+          jb.hdr_len = 0;
+        }
+        jobs.push_back(jb);
+        total_raw_bytes += static_cast<uint64_t>(jb.hdr_len) + static_cast<uint64_t>(take);
+        off += take;
+      }
     }
     cursor = mp.off + mp.len;
   }
@@ -3425,6 +3893,12 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   };
 
   size_t n_jobs = jobs.size();
+  std::vector<uint32_t> member_comp_lens(n_jobs, 0);
+  std::vector<uint32_t> member_raw_lens(n_jobs, 0);
+  for (size_t m = 0; m < n_jobs; ++m) {
+    member_raw_lens[m] = static_cast<uint32_t>(static_cast<size_t>(jobs[m].hdr_len) + jobs[m].byte_len);
+  }
+
   for (size_t w0 = 0; w0 < n_jobs; w0 += wave_sz) {
     size_t w1 = std::min(n_jobs, w0 + wave_sz);
     size_t wcnt = w1 - w0;
@@ -3458,6 +3932,9 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
         if (jb.kind == 0) {
           src_p = jb.ptr;
           src_len = jb.byte_len;
+        } else if (jb.kind == 2) {
+          src_p = jb.hdr_bytes;
+          src_len = static_cast<size_t>(jb.hdr_len);
         } else {
           src_len = static_cast<size_t>(jb.hdr_len) + jb.byte_len;
           if (xdr_buf.size() < src_len) xdr_buf.resize(src_len);
@@ -3511,7 +3988,11 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
     // Check user interrupt & render progress safely after writer thread joined & outside OpenMP!
     prog.render_current(nullptr, true);
 
-    for (const auto& v : cur_out) out_file_bytes += static_cast<uint64_t>(v.size());
+    for (size_t i = 0; i < wcnt; ++i) {
+      size_t csz = cur_out[i].size();
+      member_comp_lens[w0 + i] = static_cast<uint32_t>(csz);
+      out_file_bytes += static_cast<uint64_t>(csz);
+    }
     prev_wave_out = std::move(cur_out);
     std::FILE* fp_w = fg.fp;
     writer_thr = std::thread([fp_w, &prev_wave_out, &write_ok]() {
@@ -3530,6 +4011,95 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
 
   join_writer();
   bool ok = write_ok.load(std::memory_order_relaxed);
+
+  // Step 6 (v4.0.0): Append RFC 1952 compliant self-index empty member chain + 90B locator!
+  uint64_t index_bytes_written = 0;
+  if (ok && indexed && n_jobs <= 0x7FFFFFFFu && n_slabs <= 0x7FFFFFFFu) {
+    uint64_t data_end_off = out_file_bytes;
+    size_t blob_sz = 64u + n_jobs * 16u + n_slabs * 32u;
+    std::vector<uint8_t> idx_blob(blob_sz, 0);
+    // Header (64 bytes)
+    std::memcpy(idx_blob.data(), FSCG_IDX_MAGIC, 8);
+    write_le32(idx_blob.data() + 8,  1u); // version = 1
+    write_le32(idx_blob.data() + 12, 0u); // flags = 0
+    write_le32(idx_blob.data() + 16, static_cast<uint32_t>(n_jobs));
+    write_le32(idx_blob.data() + 20, static_cast<uint32_t>(n_slabs));
+    write_le64(idx_blob.data() + 24, ctx.nonce_a);
+    write_le64(idx_blob.data() + 32, ctx.nonce_b);
+    write_le64(idx_blob.data() + 40, total_raw_bytes);
+    write_le64(idx_blob.data() + 48, static_cast<uint64_t>(slen));
+    write_le64(idx_blob.data() + 56, data_end_off);
+
+    // Member records (16 bytes each)
+    size_t pos = 64u;
+    for (size_t m = 0; m < n_jobs; ++m) {
+      write_le32(idx_blob.data() + pos + 0, member_comp_lens[m]);
+      write_le32(idx_blob.data() + pos + 4, member_raw_lens[m]);
+      idx_blob[pos + 8] = jobs[m].kind;
+      write_le32(idx_blob.data() + pos + 12, static_cast<uint32_t>(jobs[m].slab_id));
+      pos += 16u;
+    }
+    // Slab records (32 bytes each)
+    for (size_t k = 0; k < n_slabs; ++k) {
+      const auto& sm = slab_meta[k];
+      write_le32(idx_blob.data() + pos + 0,  sm.sexp_type);
+      write_le32(idx_blob.data() + pos + 4,  sm.hdr_member);
+      write_le32(idx_blob.data() + pos + 8,  sm.first_member);
+      write_le32(idx_blob.data() + pos + 12, sm.num_members);
+      write_le64(idx_blob.data() + pos + 16, sm.xlen);
+      write_le64(idx_blob.data() + pos + 24, sm.raw_bytes);
+      pos += 32u;
+    }
+
+    uint64_t index_fnv = fnv1a_update(14695981039346656037ULL, idx_blob.data(), idx_blob.size());
+    uint32_t n_pages = 0;
+    uint64_t pages_total_bytes = 0;
+    size_t b_off = 0;
+    while (ok && b_off < idx_blob.size()) {
+      size_t take = std::min(idx_blob.size() - b_off, FSCG_PAGE_MAX_DATA);
+      std::vector<uint8_t> pg_payload(12u + take);
+      std::memcpy(pg_payload.data(), FSCG_PG_MAGIC, 4);
+      write_le32(pg_payload.data() + 4, n_pages);
+      uLong pcrc = crc32(0L, Z_NULL, 0);
+      pcrc = crc32(pcrc, idx_blob.data() + b_off, static_cast<uInt>(take));
+      write_le32(pg_payload.data() + 8, static_cast<uint32_t>(pcrc));
+      std::memcpy(pg_payload.data() + 12, idx_blob.data() + b_off, take);
+
+      auto mem = make_empty_fextra_gzip_member(pg_payload.data(), pg_payload.size());
+      if (!write_all(fg.fp, mem.data(), mem.size())) {
+        ok = false;
+      } else {
+        pages_total_bytes += static_cast<uint64_t>(mem.size());
+        n_pages++;
+      }
+      b_off += take;
+    }
+
+    if (ok) {
+      uint8_t loc[FSCG_LOCATOR_PAYLOAD];
+      std::memset(loc, 0, sizeof(loc));
+      uint64_t expected_final_sz = data_end_off + pages_total_bytes + FSCG_LOCATOR_MEMBER_BYTES;
+      std::memcpy(loc + 0, FSCG_LOC_MAGIC, 8);
+      write_le64(loc + 8,  data_end_off);
+      write_le64(loc + 16, pages_total_bytes);
+      write_le32(loc + 24, static_cast<uint32_t>(idx_blob.size()));
+      write_le32(loc + 28, n_pages);
+      write_le64(loc + 32, data_end_off);
+      write_le64(loc + 40, index_fnv);
+      write_le64(loc + 48, expected_final_sz);
+      uint64_t loc_fnv = fnv1a_update(14695981039346656037ULL, loc, 56u);
+      write_le64(loc + 56, loc_fnv);
+
+      auto loc_mem = make_empty_fextra_gzip_member(loc, FSCG_LOCATOR_PAYLOAD);
+      if (!write_all(fg.fp, loc_mem.data(), loc_mem.size())) {
+        ok = false;
+      } else {
+        index_bytes_written = pages_total_bytes + static_cast<uint64_t>(loc_mem.size());
+        out_file_bytes += index_bytes_written;
+      }
+    }
+  }
+
   if (ok && std::fflush(fg.fp) != 0) ok = false;
   if (!fg.close()) ok = false;
   if (!ok) stop("Disk write error while flushing gzip RDS: %s", file.c_str());
@@ -3542,7 +4112,7 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   auto t_s4 = std::chrono::steady_clock::now();
   std::string done_msg = format_bytes(static_cast<double>(total_raw_bytes)) + " -> " +
                          format_bytes(static_cast<double>(out_file_bytes)) +
-                         " (" + std::to_string(T) + "T gzip)";
+                         " (" + std::to_string(T) + (indexed ? "T idx-gzip)" : "T gzip)");
   prog.finish(done_msg.c_str());
 
   auto ms = [](auto a, auto b) -> double {
@@ -3550,15 +4120,773 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   };
 
   return List::create(
-    _["ok"]         = true,
-    _["file"]       = file,
-    _["n_slabs"]    = static_cast<int>(n_slabs),
-    _["n_members"]  = static_cast<int>(n_jobs),
-    _["raw_bytes"]  = static_cast<double>(total_raw_bytes),
-    _["file_bytes"] = static_cast<double>(out_file_bytes),
-    _["t_walk_ms"]  = ms(t_s0, t_s1),
-    _["t_skel_ms"]  = ms(t_s1, t_s2),
-    _["t_scan_ms"]  = ms(t_s2, t_s3),
-    _["t_comp_ms"]  = ms(t_s3, t_s4)
+    _["ok"]          = true,
+    _["indexed"]     = indexed,
+    _["file"]        = file,
+    _["n_slabs"]     = static_cast<int>(n_slabs),
+    _["n_members"]   = static_cast<int>(n_jobs),
+    _["index_bytes"] = static_cast<double>(index_bytes_written),
+    _["raw_bytes"]   = static_cast<double>(total_raw_bytes),
+    _["file_bytes"]  = static_cast<double>(out_file_bytes),
+    _["t_walk_ms"]   = ms(t_s0, t_s1),
+    _["t_skel_ms"]   = ms(t_s1, t_s2),
+    _["t_scan_ms"]   = ms(t_s2, t_s3),
+    _["t_comp_ms"]   = ms(t_s3, t_s4)
+  );
+}
+
+// ============================================================================
+// 7. FastSC v4.0.0 — 40-Core Single-File Self-Indexed Standard Gzip RDS Reader
+//    Reads standard RFC 1952 `.rds` files written with FSCG0001 trailing index
+//    via single-fd pread() + SIMD libdeflate directly into pre-allocated R
+//    vectors + cache-hot in-place bswap, overlapped with skeleton R_Unserialize!
+// ============================================================================
+namespace {
+
+struct FlatMemReader {
+  const uint8_t* data = nullptr;
+  size_t sz = 0;
+  size_t off = 0;
+  void read_bytes(void* dst, size_t len) {
+    if (len > sz - off) Rf_error("Unexpected EOF while reading indexed gzip skeleton");
+    std::memcpy(dst, data + off, len);
+    off += len;
+  }
+};
+
+int flat_mem_in_char(R_inpstream_t stream) {
+  auto* r = static_cast<FlatMemReader*>(stream->data);
+  uint8_t b = 0;
+  r->read_bytes(&b, 1);
+  return static_cast<int>(b);
+}
+
+void flat_mem_in_bytes(R_inpstream_t stream, void* buf, int length) {
+  if (length <= 0) return;
+  auto* r = static_cast<FlatMemReader*>(stream->data);
+  r->read_bytes(buf, static_cast<size_t>(length));
+}
+
+struct ParsedGzipIndex {
+  uint32_t n_members = 0;
+  uint32_t n_slabs = 0;
+  uint64_t nonce_a = 0;
+  uint64_t nonce_b = 0;
+  uint64_t total_raw_bytes = 0;
+  uint64_t skel_raw_bytes = 0;
+  uint64_t data_end_off = 0;
+
+  struct MemRec {
+    uint64_t file_off;
+    uint32_t comp_len;
+    uint32_t raw_len;
+    uint8_t  kind;
+    int32_t  slab_id;
+  };
+  struct SlabRec {
+    uint32_t sexp_type;
+    uint32_t hdr_member;
+    uint32_t first_member;
+    uint32_t num_members;
+    uint64_t xlen;
+    uint64_t raw_bytes;
+  };
+  std::vector<MemRec>  members;
+  std::vector<SlabRec> slabs;
+};
+
+static bool read_and_verify_gzip_index_from_handle(
+#if defined(__unix__) || defined(__APPLE__)
+    int fd,
+#else
+    std::FILE* fp,
+#endif
+    uint64_t file_size,
+    ParsedGzipIndex& idx_out,
+    std::string& reason_out) {
+  if (file_size < FSCG_LOCATOR_MEMBER_BYTES) {
+    reason_out = "no_index";
+    return false;
+  }
+
+  uint8_t tail_buf[FSCG_LOCATOR_MEMBER_BYTES];
+#if defined(__unix__) || defined(__APPLE__)
+  if (!pread_all(fd, tail_buf, FSCG_LOCATOR_MEMBER_BYTES, file_size - FSCG_LOCATOR_MEMBER_BYTES)) {
+    reason_out = "tail_read_error";
+    return false;
+  }
+#else
+  if (!fseek_u64(fp, static_cast<int64_t>(file_size - FSCG_LOCATOR_MEMBER_BYTES), SEEK_SET) ||
+      !read_all(fp, tail_buf, FSCG_LOCATOR_MEMBER_BYTES)) {
+    reason_out = "tail_read_error";
+    return false;
+  }
+#endif
+
+  const uint8_t* loc = nullptr;
+  size_t loc_len = 0, loc_mbytes = 0;
+  if (!parse_empty_fextra_gzip_member(tail_buf, FSCG_LOCATOR_MEMBER_BYTES, loc, loc_len, loc_mbytes) ||
+      loc_len != FSCG_LOCATOR_PAYLOAD || loc_mbytes != FSCG_LOCATOR_MEMBER_BYTES) {
+    reason_out = "no_index";
+    return false;
+  }
+  if (std::memcmp(loc, FSCG_LOC_MAGIC, 8) != 0) {
+    reason_out = "no_index";
+    return false;
+  }
+  uint64_t stored_loc_fnv = read_le64(loc + 56);
+  uint64_t calc_loc_fnv = fnv1a_update(14695981039346656037ULL, loc, 56u);
+  if (stored_loc_fnv != calc_loc_fnv) {
+    reason_out = "corrupt_locator_checksum";
+    return false;
+  }
+
+  uint64_t index_start_off   = read_le64(loc + 8);
+  uint64_t index_total_bytes = read_le64(loc + 16);
+  uint32_t index_blob_bytes  = read_le32(loc + 24);
+  uint32_t n_index_pages     = read_le32(loc + 28);
+  uint64_t data_end_off      = read_le64(loc + 32);
+  uint64_t expected_idx_fnv  = read_le64(loc + 40);
+  uint64_t expected_fsz      = read_le64(loc + 48);
+
+  if (expected_fsz != file_size ||
+      index_start_off != data_end_off ||
+      index_start_off > file_size ||
+      index_total_bytes > file_size - index_start_off ||
+      index_start_off + index_total_bytes + FSCG_LOCATOR_MEMBER_BYTES != file_size ||
+      index_blob_bytes < 64u ||
+      n_index_pages == 0u ||
+      index_total_bytes > (256ULL << 20)) {
+    reason_out = "corrupt_locator_bounds";
+    return false;
+  }
+
+  std::vector<uint8_t> pages_buf(static_cast<size_t>(index_total_bytes));
+#if defined(__unix__) || defined(__APPLE__)
+  if (!pread_all(fd, pages_buf.data(), pages_buf.size(), index_start_off)) {
+    reason_out = "index_read_error";
+    return false;
+  }
+#else
+  if (!fseek_u64(fp, static_cast<int64_t>(index_start_off), SEEK_SET) ||
+      !read_all(fp, pages_buf.data(), pages_buf.size())) {
+    reason_out = "index_read_error";
+    return false;
+  }
+#endif
+
+  std::vector<uint8_t> blob;
+  blob.reserve(index_blob_bytes);
+  size_t p_off = 0;
+  for (uint32_t pg = 0; pg < n_index_pages; ++pg) {
+    const uint8_t* pl = nullptr;
+    size_t pl_len = 0, mb = 0;
+    if (!parse_empty_fextra_gzip_member(pages_buf.data() + p_off, pages_buf.size() - p_off,
+                                        pl, pl_len, mb)) {
+      reason_out = "corrupt_index_page_wrapper";
+      return false;
+    }
+    if (pl_len < 12u || std::memcmp(pl, FSCG_PG_MAGIC, 4) != 0) {
+      reason_out = "corrupt_index_page_magic";
+      return false;
+    }
+    uint32_t pg_idx = read_le32(pl + 4);
+    uint32_t pg_crc = read_le32(pl + 8);
+    if (pg_idx != pg) {
+      reason_out = "corrupt_index_page_order";
+      return false;
+    }
+    size_t dlen = pl_len - 12u;
+    uLong calc_crc = crc32(0L, Z_NULL, 0);
+    calc_crc = crc32(calc_crc, pl + 12u, static_cast<uInt>(dlen));
+    if (static_cast<uint32_t>(calc_crc) != pg_crc) {
+      reason_out = "corrupt_index_page_crc32";
+      return false;
+    }
+    blob.insert(blob.end(), pl + 12u, pl + pl_len);
+    p_off += mb;
+  }
+  if (p_off != pages_buf.size() || blob.size() != index_blob_bytes) {
+    reason_out = "corrupt_index_page_length";
+    return false;
+  }
+  uint64_t calc_idx_fnv = fnv1a_update(14695981039346656037ULL, blob.data(), blob.size());
+  if (calc_idx_fnv != expected_idx_fnv) {
+    reason_out = "corrupt_index_checksum";
+    return false;
+  }
+
+  if (std::memcmp(blob.data(), FSCG_IDX_MAGIC, 8) != 0) {
+    reason_out = "corrupt_index_magic";
+    return false;
+  }
+  uint32_t ver = read_le32(blob.data() + 8);
+  if (ver != 1u) {
+    reason_out = "unsupported_index_version";
+    return false;
+  }
+  idx_out.n_members       = read_le32(blob.data() + 16);
+  idx_out.n_slabs         = read_le32(blob.data() + 20);
+  idx_out.nonce_a         = read_le64(blob.data() + 24);
+  idx_out.nonce_b         = read_le64(blob.data() + 32);
+  idx_out.total_raw_bytes = read_le64(blob.data() + 40);
+  idx_out.skel_raw_bytes  = read_le64(blob.data() + 48);
+  idx_out.data_end_off    = read_le64(blob.data() + 56);
+
+  uint64_t need_blob = 64ULL +
+                       static_cast<uint64_t>(idx_out.n_members) * 16ULL +
+                       static_cast<uint64_t>(idx_out.n_slabs) * 32ULL;
+  if (need_blob != blob.size() || idx_out.data_end_off != data_end_off) {
+    reason_out = "corrupt_index_table_size";
+    return false;
+  }
+
+  idx_out.members.resize(idx_out.n_members);
+  uint64_t cur_off = 0;
+  size_t pos = 64u;
+  for (uint32_t m = 0; m < idx_out.n_members; ++m) {
+    auto& mr = idx_out.members[m];
+    mr.file_off = cur_off;
+    mr.comp_len = read_le32(blob.data() + pos + 0);
+    mr.raw_len  = read_le32(blob.data() + pos + 4);
+    mr.kind     = blob[pos + 8];
+    mr.slab_id  = static_cast<int32_t>(read_le32(blob.data() + pos + 12));
+    cur_off += static_cast<uint64_t>(mr.comp_len);
+    pos += 16u;
+  }
+  if (cur_off != data_end_off) {
+    reason_out = "corrupt_member_offset_sum";
+    return false;
+  }
+
+  idx_out.slabs.resize(idx_out.n_slabs);
+  for (uint32_t k = 0; k < idx_out.n_slabs; ++k) {
+    auto& sr = idx_out.slabs[k];
+    sr.sexp_type    = read_le32(blob.data() + pos + 0);
+    sr.hdr_member   = read_le32(blob.data() + pos + 4);
+    sr.first_member = read_le32(blob.data() + pos + 8);
+    sr.num_members  = read_le32(blob.data() + pos + 12);
+    sr.xlen         = read_le64(blob.data() + pos + 16);
+    sr.raw_bytes    = read_le64(blob.data() + pos + 24);
+    pos += 32u;
+
+    size_t eb = sexp_elem_bytes(static_cast<int>(sr.sexp_type));
+    if ((sr.sexp_type != REALSXP && sr.sexp_type != INTSXP && sr.sexp_type != RAWSXP) ||
+        eb == 0 ||
+        sr.xlen > static_cast<uint64_t>((std::numeric_limits<R_xlen_t>::max)()) ||
+        sr.xlen > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(eb) ||
+        sr.xlen * static_cast<uint64_t>(eb) != sr.raw_bytes) {
+      reason_out = "corrupt_slab_record";
+      return false;
+    }
+    if (sr.hdr_member >= idx_out.n_members ||
+        idx_out.members[sr.hdr_member].kind != 2u ||
+        idx_out.members[sr.hdr_member].slab_id != static_cast<int32_t>(k)) {
+      reason_out = "corrupt_slab_hdr_member";
+      return false;
+    }
+    if (static_cast<uint64_t>(sr.first_member) + static_cast<uint64_t>(sr.num_members) > idx_out.n_members) {
+      reason_out = "corrupt_slab_member_range";
+      return false;
+    }
+    uint64_t sum_raw = 0;
+    for (uint32_t j = 0; j < sr.num_members; ++j) {
+      const auto& mr = idx_out.members[sr.first_member + j];
+      if (mr.kind != 1u || mr.slab_id != static_cast<int32_t>(k) || (mr.raw_len % eb) != 0) {
+        reason_out = "corrupt_slab_chunk_meta";
+        return false;
+      }
+      sum_raw += mr.raw_len;
+    }
+    if (sum_raw != sr.raw_bytes) {
+      reason_out = "corrupt_slab_byte_total";
+      return false;
+    }
+  }
+  return true;
+}
+
+} // anonymous namespace
+
+// [[Rcpp::export]]
+bool fast_gzip_has_index_cpp(std::string file) {
+  ParsedGzipIndex idx;
+  std::string reason;
+#if defined(__unix__) || defined(__APPLE__)
+  FdGuard fd(::open(file.c_str(), O_RDONLY));
+  if (fd.fd < 0) return false;
+  struct stat st;
+  if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  return read_and_verify_gzip_index_from_handle(fd.fd, static_cast<uint64_t>(st.st_size), idx, reason);
+#else
+  uint64_t fsz = 0; int64_t mt = 0;
+  if (!stat_file_meta(file, fsz, mt)) return false;
+  FileGuard fg(std::fopen(file.c_str(), "rb"));
+  if (!fg.fp) return false;
+  return read_and_verify_gzip_index_from_handle(fg.fp, fsz, idx, reason);
+#endif
+}
+
+// [[Rcpp::export]]
+List fast_read_indexed_gzip_cpp(std::string file,
+                                int n_threads = 24,
+                                bool show_progress = false,
+                                std::string prog_label = "readRDS(idx-gzip)") {
+  ParsedGzipIndex idx;
+  std::string reason;
+  uint64_t file_size = 0;
+
+#if defined(__unix__) || defined(__APPLE__)
+  FdGuard main_fd(::open(file.c_str(), O_RDONLY));
+  if (main_fd.fd < 0) return List::create(_["ok"] = false, _["reason"] = "open_failed");
+  struct stat st;
+  if (::fstat(main_fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return List::create(_["ok"] = false, _["reason"] = "not_regular_file");
+  }
+  file_size = static_cast<uint64_t>(st.st_size);
+  if (!read_and_verify_gzip_index_from_handle(main_fd.fd, file_size, idx, reason)) {
+    return List::create(_["ok"] = false, _["reason"] = reason);
+  }
+#if defined(POSIX_FADV_SEQUENTIAL)
+  (void)::posix_fadvise(main_fd.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+#else
+  int64_t mt = 0;
+  if (!stat_file_meta(file, file_size, mt)) {
+    return List::create(_["ok"] = false, _["reason"] = "stat_failed");
+  }
+  FileGuard fg(std::fopen(file.c_str(), "rb"));
+  if (!fg.fp) return List::create(_["ok"] = false, _["reason"] = "open_failed");
+  if (!read_and_verify_gzip_index_from_handle(fg.fp, file_size, idx, reason)) {
+    return List::create(_["ok"] = false, _["reason"] = reason);
+  }
+#endif
+
+  // Pre-allocate all final R slab vectors on R main thread (< 1ms virtual allocation!)
+  const uint32_t n_slabs = idx.n_slabs;
+  Rcpp::List slab_vecs_raii(static_cast<R_xlen_t>(n_slabs));
+  SEXP slab_vecs = SEXP(slab_vecs_raii);
+  std::vector<uint8_t*> slab_ptrs(n_slabs, nullptr);
+  std::vector<std::vector<uint8_t>> sentinels(n_slabs);
+  for (uint32_t k = 0; k < n_slabs; ++k) {
+    SEXP v = PROTECT(Rf_allocVector(static_cast<SEXPTYPE>(idx.slabs[k].sexp_type),
+                                    static_cast<R_xlen_t>(idx.slabs[k].xlen)));
+    SET_VECTOR_ELT(slab_vecs, static_cast<R_xlen_t>(k), v);
+    slab_ptrs[k] = sexp_rw_bytes(v);
+    sentinels[k] = build_xdr_sentinel_bytes(
+      static_cast<int>(idx.slabs[k].sexp_type), k, idx.nonce_a, idx.nonce_b
+    );
+    UNPROTECT(1);
+  }
+
+  // Build skeleton & slab decompression plans
+  struct SkelJob { uint64_t file_off; uint32_t comp_len; uint8_t* dst; uint32_t raw_len; };
+  struct HdrCheckJob { uint64_t file_off; uint32_t comp_len; uint32_t raw_len; uint32_t slab_id; };
+  struct SlabJob { uint64_t file_off; uint32_t comp_len; uint8_t* dst; uint32_t raw_len; int sexp_type; };
+
+  std::vector<uint8_t> skel_buf(static_cast<size_t>(idx.skel_raw_bytes));
+  std::vector<SkelJob> skel_jobs;
+  std::vector<HdrCheckJob> hdr_jobs;
+  std::vector<SlabJob> slab_jobs;
+  skel_jobs.reserve(idx.n_members);
+  hdr_jobs.reserve(n_slabs);
+  slab_jobs.reserve(idx.n_members);
+
+  size_t skel_pos = 0;
+  std::vector<uint64_t> slab_dst_off(n_slabs, 0);
+  uint64_t tot_comp = idx.data_end_off;
+  uint64_t skel_comp_bytes = 0;
+
+  for (uint32_t m = 0; m < idx.n_members; ++m) {
+    const auto& mr = idx.members[m];
+    if (mr.kind == 0u) {
+      if (skel_pos + mr.raw_len > skel_buf.size()) {
+        return List::create(_["ok"] = false, _["reason"] = "skel_size_overflow");
+      }
+      skel_jobs.push_back({mr.file_off, mr.comp_len, skel_buf.data() + skel_pos, mr.raw_len});
+      skel_pos += mr.raw_len;
+      skel_comp_bytes += mr.comp_len;
+    } else if (mr.kind == 2u) {
+      uint32_t sid = static_cast<uint32_t>(mr.slab_id);
+      if (sid >= n_slabs || skel_pos + sentinels[sid].size() > skel_buf.size()) {
+        return List::create(_["ok"] = false, _["reason"] = "sentinel_size_overflow");
+      }
+      std::memcpy(skel_buf.data() + skel_pos, sentinels[sid].data(), sentinels[sid].size());
+      skel_pos += sentinels[sid].size();
+      hdr_jobs.push_back({mr.file_off, mr.comp_len, mr.raw_len, sid});
+      skel_comp_bytes += mr.comp_len;
+    } else if (mr.kind == 1u) {
+      uint32_t sid = static_cast<uint32_t>(mr.slab_id);
+      if (sid >= n_slabs || slab_dst_off[sid] + mr.raw_len > idx.slabs[sid].raw_bytes) {
+        return List::create(_["ok"] = false, _["reason"] = "slab_dst_overflow");
+      }
+      slab_jobs.push_back({
+        mr.file_off, mr.comp_len,
+        slab_ptrs[sid] + slab_dst_off[sid], mr.raw_len,
+        static_cast<int>(idx.slabs[sid].sexp_type)
+      });
+      slab_dst_off[sid] += mr.raw_len;
+    } else {
+      return List::create(_["ok"] = false, _["reason"] = "unknown_member_kind");
+    }
+  }
+  if (skel_pos != skel_buf.size()) {
+    return List::create(_["ok"] = false, _["reason"] = "skel_length_mismatch");
+  }
+
+  FastSCProgress prog(prog_label, static_cast<int64_t>(tot_comp), show_progress,
+                      true, "", 150, tot_comp >= (10ULL << 20));
+
+  int T_eff = effective_threads(std::min<int>(
+    n_threads, std::max<int>(1, static_cast<int>(idx.n_members))
+  ));
+
+  // Cross-verify every kind=2 XDR header member matches the indexed slab's real XDR header
+  {
+    std::vector<uint8_t> ctmp(256);
+    uint8_t dec_hdr[16], exp_hdr[16];
+#ifdef HAVE_LIBDEFLATE
+    struct libdeflate_decompressor* ld_h = libdeflate_alloc_decompressor();
+#else
+    void* ld_h = nullptr;
+#endif
+    bool hdrs_ok = true;
+    for (const auto& hj : hdr_jobs) {
+      if (ctmp.size() < hj.comp_len) ctmp.resize(hj.comp_len);
+      bool r_ok = false;
+#if defined(__unix__) || defined(__APPLE__)
+      r_ok = pread_all(main_fd.fd, ctmp.data(), hj.comp_len, hj.file_off);
+#else
+      r_ok = fseek_u64(fg.fp, static_cast<int64_t>(hj.file_off), SEEK_SET) &&
+             read_all(fg.fp, ctmp.data(), hj.comp_len);
+#endif
+      size_t elen = build_xdr_vec_header(
+        static_cast<int>(idx.slabs[hj.slab_id].sexp_type), idx.slabs[hj.slab_id].xlen, exp_hdr
+      );
+      if (!r_ok || hj.raw_len != elen ||
+          !decompress_gzip_member(ctmp.data(), hj.comp_len, dec_hdr, elen, ld_h) ||
+          std::memcmp(dec_hdr, exp_hdr, elen) != 0) {
+        hdrs_ok = false;
+        break;
+      }
+    }
+#ifdef HAVE_LIBDEFLATE
+    if (ld_h) libdeflate_free_decompressor(ld_h);
+#endif
+    if (!hdrs_ok) {
+      return List::create(_["ok"] = false, _["reason"] = "xdr_header_verification_failed");
+    }
+  }
+
+  SEXP shadow_obj = R_NilValue;
+  Rcpp::RObject shadow_raii;
+
+#if defined(__unix__) || defined(__APPLE__)
+  // Stage A: Parallel decompress skeleton members into skel_buf
+  {
+    std::atomic<bool> sk_ok(true);
+    int T_sk = std::min<int>(T_eff, std::max<int>(1, static_cast<int>(skel_jobs.size())));
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(T_sk)
+#endif
+    {
+      std::vector<uint8_t> cbuf(4u << 20);
+#ifdef HAVE_LIBDEFLATE
+      struct libdeflate_decompressor* ld_d = libdeflate_alloc_decompressor();
+#else
+      void* ld_d = nullptr;
+#endif
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (int64_t i = 0; i < static_cast<int64_t>(skel_jobs.size()); ++i) {
+        if (!sk_ok.load(std::memory_order_relaxed)) continue;
+        const auto& sj = skel_jobs[static_cast<size_t>(i)];
+        if (cbuf.size() < sj.comp_len) cbuf.resize(sj.comp_len);
+        if (!pread_all(main_fd.fd, cbuf.data(), sj.comp_len, sj.file_off) ||
+            !decompress_gzip_member(cbuf.data(), sj.comp_len, sj.dst, sj.raw_len, ld_d)) {
+          sk_ok.store(false, std::memory_order_relaxed);
+        }
+        prog.add(static_cast<int64_t>(sj.comp_len));
+      }
+#ifdef HAVE_LIBDEFLATE
+      if (ld_d) libdeflate_free_decompressor(ld_d);
+#endif
+    }
+    if (!sk_ok.load(std::memory_order_relaxed)) {
+      return List::create(_["ok"] = false, _["reason"] = "skel_decompress_failed");
+    }
+  }
+
+  // Stage B: Overlap background OpenMP pread+libdeflate+bswap of pure slabs with R_Unserialize(skeleton)!
+  if (!slab_jobs.empty() && T_eff >= 2) {
+    int fd_bg = main_fd.fd;
+    int T_bg = std::max(1, T_eff - 1);
+    std::atomic<bool> cancel_flag(false);
+    std::atomic<bool> slab_ok(true);
+    std::atomic<int64_t> done_bytes(static_cast<int64_t>(skel_comp_bytes));
+    std::mutex bg_mtx;
+    std::condition_variable bg_cv;
+    bool worker_done = false;
+    std::string bg_err;
+
+    std::thread bg_worker([&]() {
+      try {
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(T_bg)
+#endif
+        {
+          std::vector<uint8_t> cbuf((4u << 20) + 65536u);
+#ifdef HAVE_LIBDEFLATE
+          struct libdeflate_decompressor* ld_d = libdeflate_alloc_decompressor();
+#else
+          void* ld_d = nullptr;
+#endif
+#ifdef _OPENMP
+          #pragma omp for schedule(dynamic, 1)
+#endif
+          for (int64_t i = 0; i < static_cast<int64_t>(slab_jobs.size()); ++i) {
+            if (cancel_flag.load(std::memory_order_relaxed)) continue;
+            const auto& sj = slab_jobs[static_cast<size_t>(i)];
+            if (sj.raw_len == 0) continue;
+            if (cbuf.size() < sj.comp_len) cbuf.resize(sj.comp_len);
+            if (!pread_all(fd_bg, cbuf.data(), sj.comp_len, sj.file_off) ||
+                !decompress_gzip_member(cbuf.data(), sj.comp_len, sj.dst, sj.raw_len, ld_d)) {
+              slab_ok.store(false, std::memory_order_relaxed);
+              cancel_flag.store(true, std::memory_order_relaxed);
+              continue;
+            }
+            bswap_slab_inplace(sj.dst, sj.raw_len, sj.sexp_type);
+            done_bytes.fetch_add(static_cast<int64_t>(sj.comp_len), std::memory_order_relaxed);
+          }
+#ifdef HAVE_LIBDEFLATE
+          if (ld_d) libdeflate_free_decompressor(ld_d);
+#endif
+        }
+      } catch (const std::exception& ex) {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        bg_err = ex.what();
+        slab_ok.store(false, std::memory_order_relaxed);
+        cancel_flag.store(true, std::memory_order_relaxed);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        bg_err = "unknown_bg_exception";
+        slab_ok.store(false, std::memory_order_relaxed);
+        cancel_flag.store(true, std::memory_order_relaxed);
+      }
+      {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        worker_done = true;
+      }
+      bg_cv.notify_all();
+    });
+    ThreadJoinGuard bg_guard(bg_worker, &cancel_flag);
+
+    // Concurrently unserialize tiny shadow skeleton on R main thread (ZERO Rprintf!)
+    FlatMemReader mr{skel_buf.data(), skel_buf.size(), 0};
+    struct R_inpstream_st in_stream;
+    R_InitInPStream(&in_stream,
+                    static_cast<R_pstream_data_t>(&mr),
+                    R_pstream_xdr_format,
+                    flat_mem_in_char,
+                    flat_mem_in_bytes,
+                    nullptr,
+                    R_NilValue);
+    UnserializeExecArg uarg{&in_stream, R_NilValue};
+    Rboolean unser_ok = R_ToplevelExec(unserialize_toplevel_cb, &uarg);
+    if (unser_ok == TRUE) {
+      shadow_raii = Rcpp::RObject(uarg.result);
+      shadow_obj = SEXP(shadow_raii);
+    } else {
+      cancel_flag.store(true, std::memory_order_relaxed);
+    }
+
+    {
+      std::unique_lock<std::mutex> lk(bg_mtx);
+      bg_cv.wait(lk, [&]() { return worker_done; });
+    }
+    bg_guard.join();
+    main_fd.close();
+
+    prog.set(done_bytes.load(std::memory_order_relaxed), nullptr, true);
+    if (unser_ok != TRUE) {
+      return List::create(_["ok"] = false, _["reason"] = "skel_unserialize_failed");
+    }
+    if (!slab_ok.load(std::memory_order_relaxed) || !bg_err.empty()) {
+      return List::create(_["ok"] = false, _["reason"] = bg_err.empty() ? "slab_decompress_failed" : bg_err);
+    }
+  } else {
+    // No slabs or single-threaded: decompress slabs sequentially/parallel then unserialize
+    if (!slab_jobs.empty()) {
+      std::atomic<bool> slab_ok(true);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(T_eff)
+#endif
+      {
+        std::vector<uint8_t> cbuf((4u << 20) + 65536u);
+#ifdef HAVE_LIBDEFLATE
+        struct libdeflate_decompressor* ld_d = libdeflate_alloc_decompressor();
+#else
+        void* ld_d = nullptr;
+#endif
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(slab_jobs.size()); ++i) {
+          if (!slab_ok.load(std::memory_order_relaxed)) continue;
+          const auto& sj = slab_jobs[static_cast<size_t>(i)];
+          if (cbuf.size() < sj.comp_len) cbuf.resize(sj.comp_len);
+          if (!pread_all(main_fd.fd, cbuf.data(), sj.comp_len, sj.file_off) ||
+              !decompress_gzip_member(cbuf.data(), sj.comp_len, sj.dst, sj.raw_len, ld_d)) {
+            slab_ok.store(false, std::memory_order_relaxed);
+            continue;
+          }
+          bswap_slab_inplace(sj.dst, sj.raw_len, sj.sexp_type);
+          prog.add(static_cast<int64_t>(sj.comp_len));
+        }
+#ifdef HAVE_LIBDEFLATE
+        if (ld_d) libdeflate_free_decompressor(ld_d);
+#endif
+      }
+      if (!slab_ok.load(std::memory_order_relaxed)) {
+        return List::create(_["ok"] = false, _["reason"] = "slab_decompress_failed");
+      }
+    }
+    main_fd.close();
+    FlatMemReader mr{skel_buf.data(), skel_buf.size(), 0};
+    struct R_inpstream_st in_stream;
+    R_InitInPStream(&in_stream,
+                    static_cast<R_pstream_data_t>(&mr),
+                    R_pstream_xdr_format,
+                    flat_mem_in_char,
+                    flat_mem_in_bytes,
+                    nullptr,
+                    R_NilValue);
+    UnserializeExecArg uarg{&in_stream, R_NilValue};
+    if (R_ToplevelExec(unserialize_toplevel_cb, &uarg) != TRUE) {
+      return List::create(_["ok"] = false, _["reason"] = "skel_unserialize_failed");
+    }
+    shadow_raii = Rcpp::RObject(uarg.result);
+    shadow_obj = SEXP(shadow_raii);
+  }
+#else
+  // Portable non-Unix path: sequential stdio reads + parallel OpenMP wave decompression
+  {
+    std::vector<std::vector<uint8_t>> sk_comp(skel_jobs.size());
+    for (size_t i = 0; i < skel_jobs.size(); ++i) {
+      sk_comp[i].resize(skel_jobs[i].comp_len);
+      if (!fseek_u64(fg.fp, static_cast<int64_t>(skel_jobs[i].file_off), SEEK_SET) ||
+          !read_all(fg.fp, sk_comp[i].data(), skel_jobs[i].comp_len)) {
+        return List::create(_["ok"] = false, _["reason"] = "skel_read_failed");
+      }
+    }
+    std::atomic<bool> sk_ok(true);
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(T_eff)
+#endif
+    {
+#ifdef HAVE_LIBDEFLATE
+      struct libdeflate_decompressor* ld_d = libdeflate_alloc_decompressor();
+#else
+      void* ld_d = nullptr;
+#endif
+#ifdef _OPENMP
+      #pragma omp for schedule(dynamic, 1)
+#endif
+      for (int64_t i = 0; i < static_cast<int64_t>(skel_jobs.size()); ++i) {
+        const auto& sj = skel_jobs[static_cast<size_t>(i)];
+        if (!decompress_gzip_member(sk_comp[static_cast<size_t>(i)].data(), sj.comp_len,
+                                    sj.dst, sj.raw_len, ld_d)) {
+          sk_ok.store(false, std::memory_order_relaxed);
+        }
+      }
+#ifdef HAVE_LIBDEFLATE
+      if (ld_d) libdeflate_free_decompressor(ld_d);
+#endif
+    }
+    if (!sk_ok.load()) return List::create(_["ok"] = false, _["reason"] = "skel_decompress_failed");
+
+    size_t wave_sz = std::max<size_t>(static_cast<size_t>(T_eff) * 4, 32);
+    for (size_t w0 = 0; w0 < slab_jobs.size(); w0 += wave_sz) {
+      size_t w1 = std::min(slab_jobs.size(), w0 + wave_sz);
+      size_t wcnt = w1 - w0;
+      std::vector<std::vector<uint8_t>> wbuf(wcnt);
+      for (size_t i = 0; i < wcnt; ++i) {
+        const auto& sj = slab_jobs[w0 + i];
+        wbuf[i].resize(sj.comp_len);
+        if (!fseek_u64(fg.fp, static_cast<int64_t>(sj.file_off), SEEK_SET) ||
+            !read_all(fg.fp, wbuf[i].data(), sj.comp_len)) {
+          return List::create(_["ok"] = false, _["reason"] = "slab_read_failed");
+        }
+      }
+      std::atomic<bool> w_ok(true);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(T_eff)
+#endif
+      {
+#ifdef HAVE_LIBDEFLATE
+        struct libdeflate_decompressor* ld_d = libdeflate_alloc_decompressor();
+#else
+        void* ld_d = nullptr;
+#endif
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(wcnt); ++i) {
+          const auto& sj = slab_jobs[w0 + static_cast<size_t>(i)];
+          if (!decompress_gzip_member(wbuf[static_cast<size_t>(i)].data(), sj.comp_len,
+                                      sj.dst, sj.raw_len, ld_d)) {
+            w_ok.store(false, std::memory_order_relaxed);
+            continue;
+          }
+          bswap_slab_inplace(sj.dst, sj.raw_len, sj.sexp_type);
+        }
+#ifdef HAVE_LIBDEFLATE
+        if (ld_d) libdeflate_free_decompressor(ld_d);
+#endif
+      }
+      if (!w_ok.load()) return List::create(_["ok"] = false, _["reason"] = "slab_decompress_failed");
+    }
+    (void)fg.close();
+  }
+  {
+    FlatMemReader mr{skel_buf.data(), skel_buf.size(), 0};
+    struct R_inpstream_st in_stream;
+    R_InitInPStream(&in_stream,
+                    static_cast<R_pstream_data_t>(&mr),
+                    R_pstream_xdr_format,
+                    flat_mem_in_char,
+                    flat_mem_in_bytes,
+                    nullptr,
+                    R_NilValue);
+    UnserializeExecArg uarg{&in_stream, R_NilValue};
+    if (R_ToplevelExec(unserialize_toplevel_cb, &uarg) != TRUE) {
+      return List::create(_["ok"] = false, _["reason"] = "skel_unserialize_failed");
+    }
+    shadow_raii = Rcpp::RObject(uarg.result);
+    shadow_obj = SEXP(shadow_raii);
+  }
+#endif
+
+  // Restore every slab sentinel and verify exact 1-to-1 match for all n_slabs
+  SEXP final_obj = shadow_obj;
+  if (n_slabs > 0) {
+    XdrSlabRestoreCtx rctx(slab_vecs, idx.nonce_a, idx.nonce_b);
+    final_obj = PROTECT(rctx.restore(shadow_obj, 0));
+    bool all_ok = rctx.all_restored_once();
+    UNPROTECT(1);
+    if (!all_ok) {
+      return List::create(_["ok"] = false, _["reason"] = "incomplete_sentinel_restore");
+    }
+  }
+
+  std::string done_msg = format_bytes(static_cast<double>(file_size)) + " -> " +
+                         format_bytes(static_cast<double>(idx.total_raw_bytes)) +
+                         " (" + std::to_string(T_eff) + "T idx-gzip)";
+  prog.finish(done_msg.c_str());
+
+  return List::create(
+    _["ok"]    = true,
+    _["value"] = final_obj
   );
 }

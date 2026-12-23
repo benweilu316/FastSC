@@ -105,8 +105,24 @@ fast_fs_avail_bytes_cpp <- function(dir_path) {
     .Call(`_FastSC_fast_fs_avail_bytes_cpp`, dir_path)
 }
 
-fast_save_gzip_parallel_cpp <- function(obj, file, level = 3L, n_threads = 24L, slab_min_bytes = 1048576.0, show_progress = FALSE, prog_label = "saveRDS(gzip)") {
-    .Call(`_FastSC_fast_save_gzip_parallel_cpp`, obj, file, level, n_threads, slab_min_bytes, show_progress, prog_label)
+fast_save_gzip_parallel_cpp <- function(obj, file, level = 3L, n_threads = 24L, slab_min_bytes = 1048576.0, show_progress = FALSE, prog_label = "saveRDS(gzip)", indexed = TRUE) {
+    .Call(`_FastSC_fast_save_gzip_parallel_cpp`, obj, file, level, n_threads, slab_min_bytes, show_progress, prog_label, indexed)
+}
+
+fast_gzip_has_index_cpp <- function(file) {
+    .Call(`_FastSC_fast_gzip_has_index_cpp`, file)
+}
+
+fast_read_indexed_gzip_cpp <- function(file, n_threads = 24L, show_progress = FALSE, prog_label = "readRDS(idx-gzip)") {
+    .Call(`_FastSC_fast_read_indexed_gzip_cpp`, file, n_threads, show_progress, prog_label)
+}
+
+fast_leiden_cpp <- function(snn_mat, resolutions, objective_function = "modularity", beta = 0.01, n_iterations = 10L, seed = 0L, group_singletons = TRUE, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_leiden_cpp`, snn_mat, resolutions, objective_function, beta, n_iterations, seed, group_singletons, n_threads, show_progress)
+}
+
+fast_leiden_edgelist_cpp <- function(n_nodes, from1, to1, weight, resolutions, objective_function = "modularity", beta = 0.01, n_iterations = 2L, seed = 0L, group_singletons = FALSE, n_threads = 24L, show_progress = FALSE) {
+    .Call(`_FastSC_fast_leiden_edgelist_cpp`, n_nodes, from1, to1, weight, resolutions, objective_function, beta, n_iterations, seed, group_singletons, n_threads, show_progress)
 }
 
 fast_wilcox_multilayer_cpp <- function(counts_list, group_id1, n_groups, cell_umi, scale_factor = 10000.0, pseudocount = 1.0, seurat_v5_fc = TRUE, min_cells_gene = 10L, n_threads = 24L, show_progress = FALSE) {
@@ -131,5 +147,13 @@ fast_multilayer_sct_resvar_cpp <- function(counts_list, cell_umi, gene_umi, thet
 
 fast_zero_dense_pca_cpp <- function(counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat = NULL, scale_after_regress = TRUE, scale_factor = 10000.0, clip_val = 10.0, npcs = 50L, oversample = 20L, q_iter = 3L, n_threads = 24L, seed = 42L, show_progress = FALSE) {
     .Call(`_FastSC_fast_zero_dense_pca_cpp`, counts_list, hvg_idx1, cell_umi, mode, param1, param2, res_mean, cov_mat, scale_after_regress, scale_factor, clip_val, npcs, oversample, q_iter, n_threads, seed, show_progress)
+}
+
+fast_umap_spectral_init_cpp <- function(knn_idx, knn_dist, ndim = 2L, set_op_mix_ratio = 1.0, local_connectivity = 1.0, bandwidth = 1.0, tol = 1e-5, max_restarts = 200L, ncv = 0L, seed = 42L, n_threads = 24L, return_fgraph = TRUE) {
+    .Call(`_FastSC_fast_umap_spectral_init_cpp`, knn_idx, knn_dist, ndim, set_op_mix_ratio, local_connectivity, bandwidth, tol, max_restarts, ncv, seed, n_threads, return_fgraph)
+}
+
+fast_spectral_eigs_cpp <- function(sym_graph, ndim = 2L, tol = 1e-5, max_restarts = 200L, ncv = 0L, seed = 42L, n_threads = 24L) {
+    .Call(`_FastSC_fast_spectral_eigs_cpp`, sym_graph, ndim, tol, max_restarts, ncv, seed, n_threads)
 }
 
