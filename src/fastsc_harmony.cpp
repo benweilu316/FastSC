@@ -1,12 +1,13 @@
 // ============================================================================
-// FastSC v3.0 — Native OpenMP + AVX-512 FastHarmony2 (Schur-Complement Solver)
+// FastSC v3.3.1 — Native OpenMP + AVX-512 FastHarmony2 (Schur-Complement Solver)
 // Zero OpenBLAS calls (100% immune to libopenblasp+OpenMP deadlocks!)
 // Supports:
 //   - Single-variable O(B) closed-form Schur-complement ridge solver (0 inversion!)
-//   - Multi-variable pure-C++ Cholesky ridge solver (arbitrary covariates!)
+//   - Multi-variable pure-C++ Cholesky ridge solver with unified pre-solve batch pruning
+//   - Automatic pruning of constant (1-level) covariates so adding constants is invariant
+//   - Per-covariate or scalar ridge penalty (lambda_vec / lambda_fixed)
 //   - Harmony2 dynamic per-cluster-per-batch regularization (lambda_kb = alpha * E_kb)
-//     and automatic batch pruning (batch_prop_cutoff) to protect rare cell types!
-//   - Parallel spherical k-means++ initialization + cache-fused block E-step
+//   - Memory-budgeted multi-covariate solver & zero per-cell heap allocations
 // ============================================================================
 
 #include "fastsc_common.h"
@@ -52,7 +53,6 @@ static void spherical_kmeans_init(const std::vector<float>& Z_cos,
   if (S == N) {
     for (int64_t i = 0; i < N; ++i) sub_idx[i] = i;
   } else {
-    // Deterministic stride + jittered stratified sample covering whole index space
     double step = static_cast<double>(N) / static_cast<double>(S);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     for (int64_t i = 0; i < S; ++i) {
@@ -136,6 +136,7 @@ static void spherical_kmeans_init(const std::vector<float>& Z_cos,
         for (int c = 0; c < D; ++c) dst[c] += static_cast<double>(z[c]);
       }
     }
+    std::vector<double> tmp(D, 0.0);
     for (int k = 0; k < K; ++k) {
       int64_t cnt = 0;
       for (int t = 0; t < T; ++t) cnt += C_loc[t][k];
@@ -147,7 +148,6 @@ static void spherical_kmeans_init(const std::vector<float>& Z_cos,
         continue;
       }
       double ss = 0.0;
-      std::vector<double> tmp(D, 0.0);
       for (int c = 0; c < D; ++c) {
         double s = 0.0;
         for (int t = 0; t < T; ++t) s += Y_loc[t][static_cast<size_t>(k) * D + c];
@@ -182,66 +182,140 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
                       double eps_harmony = 1e-4,
                       int n_threads = 24,
                       int seed = 42,
-                      bool show_progress = false) {
+                      bool show_progress = false,
+                      const NumericVector& lambda_vec = NumericVector::create()) {
   int64_t N = Z_in.nrow();
   int D = Z_in.ncol();
-  int M = batch_mat.ncol();
+  int M_in = batch_mat.ncol();
   if (N < 2 || D < 1) stop("Z_in must have >= 2 cells and >= 1 dimension");
   if (batch_mat.nrow() != N) stop("batch_mat row count mismatch");
-  if (n_levels.size() != M || theta_vec.size() != M) stop("n_levels/theta_vec length mismatch");
+  if (n_levels.size() != M_in || theta_vec.size() != M_in) stop("n_levels/theta_vec length mismatch");
+  if (!std::isfinite(sigma) || sigma <= 0.0) stop("sigma must be finite and > 0");
+  if (!std::isfinite(alpha) || alpha < 0.0) stop("alpha must be finite and >= 0");
+  if (!std::isfinite(lambda_min) || lambda_min <= 0.0) stop("lambda_min must be finite and > 0");
+  if (!std::isfinite(tau) || tau < 0.0) stop("tau must be finite and >= 0");
+  if (!std::isfinite(block_size) || block_size <= 0.0 || block_size > 1.0) {
+    stop("block_size must be finite and in (0, 1]");
+  }
+  if (!std::isfinite(batch_prop_cutoff) || batch_prop_cutoff < 0.0 || batch_prop_cutoff >= 1.0) {
+    stop("batch_prop_cutoff must be finite and in [0, 1)");
+  }
+  if (max_iter_harmony < 0 || max_iter_cluster < 1) stop("Invalid iteration counts");
+  if (!std::isfinite(eps_cluster) || !std::isfinite(eps_harmony)) stop("eps_cluster/eps_harmony must be finite");
+  if (lambda_vec.size() > 0 && lambda_vec.size() != 1 && lambda_vec.size() != M_in) {
+    stop("lambda_vec must be empty, length 1, or length ncol(batch_mat)");
+  }
 
   int K = std::max(2, std::min<int>(nclust, static_cast<int>(N - 1)));
   int T = effective_threads(n_threads);
-  int prev_blas = save_and_set_blas_threads(1);
+  BlasThreadGuard blas_guard(1);
 
-  // Pad D to multiple of 16 for clean AVX-512 vectorization (zeros in padding slots!)
-  int D_pad = ((D + 15) / 16) * 16;
+  // Validate all input batch columns and drop constant (1-level) uninformative covariates
+  // (P0-20: guarantees adding constant covariates leaves Harmony results strictly invariant!)
+  std::vector<int> eff_cols;
+  eff_cols.reserve(M_in);
+  for (int m = 0; m < M_in; ++m) {
+    int Bm = n_levels[m];
+    if (Bm < 1) stop("Each batch variable must have >= 1 level");
+    if (!std::isfinite(theta_vec[m]) || theta_vec[m] < 0.0) {
+      stop("theta_vec must be finite and >= 0");
+    }
+    const int* bm = batch_mat.begin() + static_cast<size_t>(m) * N;
+    int first_b = -1;
+    bool has_multi = false;
+    for (int64_t i = 0; i < N; ++i) {
+      int raw = bm[i];
+      if (raw == NA_INTEGER || raw < 1 || raw > Bm) {
+        stop("batch_mat index out of range or NA");
+      }
+      if (first_b < 0) first_b = raw;
+      else if (raw != first_b) has_multi = true;
+    }
+    if (Bm > 1 && has_multi) {
+      eff_cols.push_back(m);
+    }
+  }
 
-  // Copy Z_in (column-major R) -> row-major Z_orig (N x D_pad float)
-  std::vector<float> Z_orig(static_cast<size_t>(N) * D_pad, 0.0f);
+  // Validate Z_in finiteness
   const double* zin_ptr = Z_in.begin();
+  std::atomic<int> bad_z(0);
+  int D_pad = ((D + 15) / 16) * 16;
+  std::vector<float> Z_orig(static_cast<size_t>(N) * D_pad, 0.0f);
 #ifdef _OPENMP
   #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int64_t i = 0; i < N; ++i) {
+    if (bad_z.load(std::memory_order_relaxed) != 0) continue;
     float* zr = &Z_orig[static_cast<size_t>(i) * D_pad];
     for (int c = 0; c < D; ++c) {
-      zr[c] = static_cast<float>(zin_ptr[static_cast<size_t>(c) * N + i]);
+      double v = zin_ptr[static_cast<size_t>(c) * N + i];
+      if (!std::isfinite(v)) {
+        bad_z.store(1, std::memory_order_relaxed);
+        break;
+      }
+      zr[c] = static_cast<float>(v);
     }
   }
+  if (bad_z.load(std::memory_order_relaxed) != 0) {
+    stop("Z_in contains non-finite (NA/NaN/Inf) values");
+  }
 
-  // Unpack batch assignments (0-based) and build per-covariate level counts & CSR indices
+  // If all covariates are constant or max_iter_harmony == 0, return unmodified embedding
+  if (eff_cols.empty() || max_iter_harmony == 0) {
+    NumericMatrix Z_copy = Rcpp::clone(Z_in);
+    return List::create(
+      _["embeddings"]  = Z_copy,
+      _["n_iter"]      = 0,
+      _["obj_history"] = NumericVector(0),
+      _["nclust"]      = K
+    );
+  }
+
+  int M = static_cast<int>(eff_cols.size());
   std::vector<int> B_var(M), B_off(M + 1, 0);
+  std::vector<double> eff_theta(M, 0.0);
+  std::vector<double> eff_lambda(M, lambda_fixed);
   for (int m = 0; m < M; ++m) {
-    B_var[m] = n_levels[m];
-    if (B_var[m] < 1) stop("Each batch variable must have >= 1 level");
+    int orig_m = eff_cols[m];
+    B_var[m] = n_levels[orig_m];
     B_off[m + 1] = B_off[m] + B_var[m];
+    eff_theta[m] = theta_vec[orig_m];
+    if (lambda_vec.size() == M_in) {
+      eff_lambda[m] = lambda_vec[orig_m];
+    } else if (lambda_vec.size() == 1) {
+      eff_lambda[m] = lambda_vec[0];
+    } else {
+      eff_lambda[m] = lambda_fixed;
+    }
+    if (!std::isfinite(eff_lambda[m])) stop("lambda must be finite");
   }
   int B_tot = B_off[M];
 
-  // Store row-major batch_id[i * M + m]
+  // Store row-major batch_id[i * M + m] and variable ownership per global batch level
   std::vector<int> batch_id(static_cast<size_t>(N) * M);
-  std::vector<double> Pr_b(B_tot, 0.0); // global frequency p_b = N_b / N
+  std::vector<double> Pr_b(B_tot, 0.0);
   std::vector<double> Nb_cnt(B_tot, 0.0);
+  std::vector<double> bg_lambda(B_tot, -1.0);
   for (int m = 0; m < M; ++m) {
-    const int* bm = batch_mat.begin() + static_cast<size_t>(m) * N;
+    int orig_m = eff_cols[m];
+    const int* bm = batch_mat.begin() + static_cast<size_t>(orig_m) * N;
     int off = B_off[m];
     int Bm = B_var[m];
     for (int64_t i = 0; i < N; ++i) {
       int b = bm[i] - 1;
-      if (b < 0 || b >= Bm) stop("batch_mat index out of range");
       batch_id[static_cast<size_t>(i) * M + m] = b;
       Nb_cnt[off + b] += 1.0;
     }
     for (int b = 0; b < Bm; ++b) {
       Pr_b[off + b] = Nb_cnt[off + b] / static_cast<double>(N);
+      bg_lambda[off + b] = eff_lambda[m];
     }
   }
 
   // Effective theta per batch level (supports tau small-cluster protection)
   std::vector<double> theta_eff(B_tot, 0.0);
   for (int m = 0; m < M; ++m) {
-    double th = theta_vec[m];
+    double th = eff_theta[m];
     int off = B_off[m];
     for (int b = 0; b < B_var[m]; ++b) {
       if (tau > 0.0) {
@@ -253,7 +327,7 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
     }
   }
 
-  // For M == 1 (fast Schur path), build zero-conflict CSR index of cells per batch!
+  // For M == 1 (fast Schur path), build zero-conflict CSR index of cells per batch
   std::vector<int64_t> b_ptr;
   std::vector<int64_t> b_cells;
   if (M == 1) {
@@ -278,7 +352,7 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
   // Soft cluster assignment matrix R (N x K, row-major float)
   std::vector<float> R(static_cast<size_t>(N) * K, 0.0f);
   std::vector<double> Nk(K, 0.0);
-  std::vector<double> O(static_cast<size_t>(B_tot) * K, 0.0); // [b_global * K + k]
+  std::vector<double> O(static_cast<size_t>(B_tot) * K, 0.0);
   std::vector<double> E(static_cast<size_t>(B_tot) * K, 0.0);
 
   const float inv_sigma2 = static_cast<float>(2.0 / sigma);
@@ -367,7 +441,6 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
     double km_loss = 0.0;
     double ent_loss = 0.0;
 
-    // 1. Update Y = row_normalize(R^T * Z_cos)
 #ifdef _OPENMP
     #pragma omp parallel num_threads(T)
 #endif
@@ -392,9 +465,9 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         }
       }
     }
+    std::vector<double> tmp(D_pad, 0.0);
     for (int k = 0; k < K; ++k) {
       double ss = 0.0;
-      std::vector<double> tmp(D_pad, 0.0);
       for (int c = 0; c < D_pad; ++c) {
         double s = 0.0;
         for (int t = 0; t < T; ++t) s += Y_loc[t][static_cast<size_t>(k) * D_pad + c];
@@ -408,7 +481,6 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
       }
     }
 
-    // 2. Compute exact objective: kmeans + sigma*entropy + sigma*theta*KL(O || E)
 #ifdef _OPENMP
     #pragma omp parallel for reduction(+:km_loss,ent_loss) schedule(static) num_threads(T)
 #endif
@@ -446,13 +518,8 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
     return km_loss + sigma * ent_loss + sigma * div_loss;
   };
 
-  // Pre-allocate M-step buffers
-  std::vector<double> W_all; // [K * B_tot * D_pad]
-  if (M == 1) {
-    W_all.resize(static_cast<size_t>(K) * B_var[0] * D_pad, 0.0);
-  } else {
-    W_all.resize(static_cast<size_t>(K) * B_tot * D_pad, 0.0);
-  }
+  // Pre-allocate M-step buffer W_all [B_tot * K * D_pad]
+  std::vector<double> W_all(static_cast<size_t>(B_tot) * K * D_pad, 0.0);
 
   std::vector<double> obj_history;
   double prev_harmony_obj = 1e300;
@@ -463,15 +530,13 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
   // Main Harmony EM Loop
   // ==========================================================================
   for (int h_it = 0; h_it < max_iter_harmony; ++h_it) {
-    iter_done = h_it + 1;
     Rcpp::checkUserInterrupt();
 
     // ------------------------------------------------------------------------
-    // E-step: Block-wise Diversity-Penalized Soft Clustering (L1-resident AVX-512)
+    // E-step: Block-wise Diversity-Penalized Soft Clustering
     // ------------------------------------------------------------------------
     double prev_cl_obj = 1e300;
     for (int cl_it = 0; cl_it < max_iter_cluster; ++cl_it) {
-      // Shuffle cell order for stochastic block updates
       std::shuffle(perm.begin(), perm.end(), shuf_rng);
 
       for (int blk = 0; blk < n_blocks; ++blk) {
@@ -631,20 +696,22 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         }
       } // end blocks
 
+      // P1-19 fix: always update prev_cl_obj BEFORE breaking on convergence
       double cur_cl_obj = update_centroids_and_objective();
+      bool cl_conv = false;
       if (cl_it > 0 && std::isfinite(prev_cl_obj)) {
         double rel = (prev_cl_obj - cur_cl_obj) / std::max(1.0, std::abs(prev_cl_obj));
-        if (rel >= 0.0 && rel < eps_cluster) break;
+        if (rel >= 0.0 && rel < eps_cluster) cl_conv = true;
       }
       prev_cl_obj = cur_cl_obj;
+      if (cl_conv) break;
     } // end E-step
 
-    // Record Harmony outer objective & check outer convergence (skip check on iter 0)
+    // Record accurate latest objective & check outer convergence (skip check on iter 0)
     obj_history.push_back(prev_cl_obj);
     if (h_it > 0 && std::isfinite(prev_harmony_obj)) {
       double rel_h = (prev_harmony_obj - prev_cl_obj) / std::max(1.0, std::abs(prev_harmony_obj));
       if (rel_h >= 0.0 && rel_h < eps_harmony) {
-        // Still apply final correction below or stop if converged after previous correction
         break;
       }
     }
@@ -656,10 +723,10 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
     if (M == 1) {
       // ULTRA-FAST O(B) CLOSED-FORM SCHUR COMPLEMENT SOLVER (ZERO MATRIX INVERSION!)
       int B = B_var[0];
+      double lam_var0 = eff_lambda[0];
       std::vector<double> n_kb(static_cast<size_t>(B) * K, 0.0);
       std::vector<double> S_kb(static_cast<size_t>(B) * K * D_pad, 0.0);
 
-      // Parallel over batches using CSR index -> ZERO write contention, tiny RAM!
 #ifdef _OPENMP
       #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
 #endif
@@ -685,7 +752,6 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         }
       }
 
-      // Solve closed-form Schur complement independently for each cluster k in parallel!
 #ifdef _OPENMP
       #pragma omp parallel for schedule(static) num_threads(T)
 #endif
@@ -693,16 +759,13 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         double n_k = 0.0;
         for (int b = 0; b < B; ++b) n_k += n_kb[static_cast<size_t>(b) * K + k];
         if (n_k < 1e-12) {
+          // P0-21 fix: pointer arithmetic + std::fill_n (never forms &W_all[W_all.size()])
           for (int b = 0; b < B; ++b) {
-            std::fill(&W_all[(static_cast<size_t>(b) * K + k) * D_pad],
-                      &W_all[(static_cast<size_t>(b) * K + k + 1) * D_pad], 0.0);
+            std::fill_n(W_all.data() + (static_cast<size_t>(b) * K + k) * D_pad, D_pad, 0.0);
           }
           continue;
         }
 
-        // Cancellation-free Schur complement:
-        // W0 = [sum_b (lam_kb / (n_kb + lam_kb)) * S_kb] / [sum_b (n_kb * lam_kb / (n_kb + lam_kb))]
-        // Wb = (S_kb - n_kb * W0) / (n_kb + lam_kb)
         std::vector<double> lam_b(B, 0.0);
         std::vector<uint8_t> active(B, 0);
         double denom = 0.0;
@@ -716,7 +779,7 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
           }
           active[b] = 1;
           double ekb = n_k * Pr_b[b];
-          double lam = (lambda_fixed > 0.0) ? lambda_fixed : std::max(lambda_min, alpha * ekb);
+          double lam = (lam_var0 > 0.0) ? lam_var0 : std::max(lambda_min, alpha * ekb);
           lam_b[b] = lam;
           double w = lam / (nb + lam);
           denom += nb * w;
@@ -730,11 +793,10 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
           for (int c = 0; c < D_pad; ++c) W0[c] = num[c] * inv_den;
         }
 
-        // Store W_all indexed as [b * K + k] * D_pad for cache-friendly cell update!
         for (int b = 0; b < B; ++b) {
-          double* w_dst = &W_all[(static_cast<size_t>(b) * K + k) * D_pad];
+          double* w_dst = W_all.data() + (static_cast<size_t>(b) * K + k) * D_pad;
           if (!active[b]) {
-            std::fill(w_dst, w_dst + D_pad, 0.0);
+            std::fill_n(w_dst, D_pad, 0.0);
           } else {
             double nb = n_kb[static_cast<size_t>(b) * K + k];
             double inv_nl = 1.0 / (nb + lam_b[b]);
@@ -746,138 +808,244 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
         }
       }
 
-      // Single-pass 40-core lock-free coordinate correction + L2 re-normalization!
+      // Thread-local pre-allocated shift buffer (zero per-cell heap allocation!)
 #ifdef _OPENMP
-      #pragma omp parallel for schedule(static) num_threads(T)
+      #pragma omp parallel num_threads(T)
 #endif
-      for (int64_t i = 0; i < N; ++i) {
-        int b = batch_id[i];
-        const float* ri = &R[static_cast<size_t>(i) * K];
-        const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
-        float* zc = &Z_corr[static_cast<size_t>(i) * D_pad];
-        float* zn = &Z_cos[static_cast<size_t>(i) * D_pad];
-        const double* wb_mat = &W_all[static_cast<size_t>(b) * K * D_pad];
-
-        double shift[64];
-        std::vector<double> shift_dyn;
-        double* sh = (D_pad <= 64) ? shift : (shift_dyn.assign(D_pad, 0.0), shift_dyn.data());
-        if (D_pad <= 64) std::memset(sh, 0, static_cast<size_t>(D_pad) * sizeof(double));
-
-        for (int k = 0; k < K; ++k) {
-          float rk = ri[k];
-          if (rk < 1e-6f) continue;
-          double drk = static_cast<double>(rk);
-          const double* wk = wb_mat + static_cast<size_t>(k) * D_pad;
-#ifdef _OPENMP
-          #pragma omp simd
-#endif
-          for (int c = 0; c < D_pad; ++c) sh[c] += drk * wk[c];
-        }
-        float ss = 0.0f;
-        for (int c = 0; c < D; ++c) {
-          float v = static_cast<float>(static_cast<double>(zo[c]) - sh[c]);
-          zc[c] = v;
-          ss += v * v;
-        }
-        for (int c = D; c < D_pad; ++c) { zc[c] = 0.0f; zn[c] = 0.0f; }
-        float inv = (ss > 1e-24f) ? (1.0f / std::sqrt(ss)) : 0.0f;
-        for (int c = 0; c < D; ++c) zn[c] = zc[c] * inv;
-      }
-
-    } else {
-      // MULTI-COVARIATE PURE-C++ CHOLESKY SOLVER (ZERO OpenBLAS!)
-      int P = B_tot + 1; // [0 = intercept, 1..B_tot = dummy indicators]
-#ifdef _OPENMP
-      #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
-#endif
-      for (int k = 0; k < K; ++k) {
-        std::vector<double> G_mat(static_cast<size_t>(P) * P, 0.0);
-        std::vector<double> RHS(static_cast<size_t>(P) * D_pad, 0.0);
-        double n_k = 0.0;
-        std::vector<int> active_cols(M + 1);
-        active_cols[0] = 0;
-
-        for (int64_t i = 0; i < N; ++i) {
-          float rk = R[static_cast<size_t>(i) * K + k];
-          if (rk < 1e-6f) continue;
-          double drk = static_cast<double>(rk);
-          n_k += drk;
-          for (int m = 0; m < M; ++m) {
-            active_cols[m + 1] = 1 + B_off[m] + batch_id[static_cast<size_t>(i) * M + m];
-          }
-          for (int a = 0; a <= M; ++a) {
-            int ca = active_cols[a];
-            for (int b = a; b <= M; ++b) {
-              int cb = active_cols[b];
-              G_mat[static_cast<size_t>(ca) * P + cb] += drk;
-            }
-            const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
-            double* rhs_a = &RHS[static_cast<size_t>(ca) * D_pad];
-            for (int c = 0; c < D; ++c) rhs_a[c] += drk * static_cast<double>(zo[c]);
-          }
-        }
-        // Symmetrize and add ridge diagonal (intercept unpenalized, tiny jitter for SPD)
-        for (int a = 0; a < P; ++a) {
-          for (int b = a + 1; b < P; ++b) {
-            G_mat[static_cast<size_t>(b) * P + a] = G_mat[static_cast<size_t>(a) * P + b];
-          }
-        }
-        G_mat[0] += 1e-12;
-        std::vector<double> nb_raw(B_tot, 0.0);
-        for (int bg = 0; bg < B_tot; ++bg) {
-          nb_raw[bg] = G_mat[static_cast<size_t>(bg + 1) * P + (bg + 1)];
-          double ekb = n_k * Pr_b[bg];
-          double lam = (lambda_fixed > 0.0) ? lambda_fixed : std::max(lambda_min, alpha * ekb);
-          G_mat[static_cast<size_t>(bg + 1) * P + (bg + 1)] += lam;
-        }
-
-        tiny_chol_solve(G_mat, P, RHS, D_pad);
-        // Copy batch offsets (rows 1..B_tot) into W_all[(bg * K + k) * D_pad]
-        for (int bg = 0; bg < B_tot; ++bg) {
-          double* dst = &W_all[(static_cast<size_t>(bg) * K + k) * D_pad];
-          if (n_k > 0.0 && (nb_raw[bg] / n_k) < batch_prop_cutoff) {
-            std::fill(dst, dst + D_pad, 0.0);
-          } else {
-            std::memcpy(dst, &RHS[static_cast<size_t>(bg + 1) * D_pad],
-                        static_cast<size_t>(D_pad) * sizeof(double));
-          }
-        }
-      }
-
-#ifdef _OPENMP
-      #pragma omp parallel for schedule(static) num_threads(T)
-#endif
-      for (int64_t i = 0; i < N; ++i) {
-        const float* ri = &R[static_cast<size_t>(i) * K];
-        const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
-        float* zc = &Z_corr[static_cast<size_t>(i) * D_pad];
-        float* zn = &Z_cos[static_cast<size_t>(i) * D_pad];
+      {
         std::vector<double> sh(D_pad, 0.0);
-        for (int m = 0; m < M; ++m) {
-          int bg = B_off[m] + batch_id[static_cast<size_t>(i) * M + m];
-          const double* wb_mat = &W_all[static_cast<size_t>(bg) * K * D_pad];
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t i = 0; i < N; ++i) {
+          int b = batch_id[i];
+          const float* ri = &R[static_cast<size_t>(i) * K];
+          const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
+          float* zc = &Z_corr[static_cast<size_t>(i) * D_pad];
+          float* zn = &Z_cos[static_cast<size_t>(i) * D_pad];
+          const double* wb_mat = W_all.data() + static_cast<size_t>(b) * K * D_pad;
+
+          std::fill(sh.begin(), sh.end(), 0.0);
           for (int k = 0; k < K; ++k) {
             float rk = ri[k];
             if (rk < 1e-6f) continue;
             double drk = static_cast<double>(rk);
             const double* wk = wb_mat + static_cast<size_t>(k) * D_pad;
-            for (int c = 0; c < D; ++c) sh[c] += drk * wk[c];
+#ifdef _OPENMP
+            #pragma omp simd
+#endif
+            for (int c = 0; c < D_pad; ++c) sh[c] += drk * wk[c];
+          }
+          float ss = 0.0f;
+          for (int c = 0; c < D; ++c) {
+            float v = static_cast<float>(static_cast<double>(zo[c]) - sh[c]);
+            zc[c] = v;
+            ss += v * v;
+          }
+          for (int c = D; c < D_pad; ++c) { zc[c] = 0.0f; zn[c] = 0.0f; }
+          float inv = (ss > 1e-24f) ? (1.0f / std::sqrt(ss)) : 0.0f;
+          for (int c = 0; c < D; ++c) zn[c] = zc[c] * inv;
+        }
+      }
+
+    } else {
+      // MULTI-COVARIATE PURE-C++ CHOLESKY SOLVER (Unified Pre-Solve Batch Pruning & Memory-Budgeted!)
+      int P_max = B_tot + 1;
+      // Budget <= 2 GiB across concurrent cluster Cholesky solves to prevent OpenMP OOM abort (P1-20)
+      double per_thr_bytes = (2.0 * static_cast<double>(P_max) * static_cast<double>(P_max) +
+                              static_cast<double>(P_max) * static_cast<double>(D_pad)) *
+                             static_cast<double>(sizeof(double));
+      int T_solve = T;
+      if (per_thr_bytes > 0.0) {
+        int max_by_mem = std::max(1, static_cast<int>(2147483648.0 / per_thr_bytes));
+        T_solve = std::min(T, max_by_mem);
+      }
+
+      std::atomic<int> oom_flag(0);
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(T_solve)
+#endif
+      {
+        std::vector<double> nb_raw(B_tot, 0.0);
+        std::vector<int> bg_to_col(B_tot, -1);
+        std::vector<int> act_bgs;
+        act_bgs.reserve(B_tot);
+        std::vector<int> active_cols(M + 1, 0);
+        std::vector<double> G_mat;
+        std::vector<double> RHS;
+
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int k = 0; k < K; ++k) {
+          if (oom_flag.load(std::memory_order_relaxed) != 0) continue;
+
+          // Pass 1: compute per-batch soft counts nb_raw[bg] and total n_k for cluster k
+          std::fill(nb_raw.begin(), nb_raw.end(), 0.0);
+          double n_k = 0.0;
+          for (int64_t i = 0; i < N; ++i) {
+            float rk = R[static_cast<size_t>(i) * K + k];
+            if (rk < 1e-6f) continue;
+            double drk = static_cast<double>(rk);
+            n_k += drk;
+            const int* b_row = &batch_id[static_cast<size_t>(i) * M];
+            for (int m = 0; m < M; ++m) {
+              nb_raw[B_off[m] + b_row[m]] += drk;
+            }
+          }
+
+          if (n_k < 1e-12) {
+            for (int bg = 0; bg < B_tot; ++bg) {
+              std::fill_n(W_all.data() + (static_cast<size_t>(bg) * K + k) * D_pad, D_pad, 0.0);
+            }
+            continue;
+          }
+
+          // P0-20 fix: prune low-proportion batches BEFORE forming the normal equations
+          // so pruned batches never perturb intercept W0 or active batch coefficients
+          std::fill(bg_to_col.begin(), bg_to_col.end(), -1);
+          act_bgs.clear();
+          for (int bg = 0; bg < B_tot; ++bg) {
+            if ((nb_raw[bg] / n_k) >= batch_prop_cutoff) {
+              bg_to_col[bg] = static_cast<int>(act_bgs.size()) + 1;
+              act_bgs.push_back(bg);
+            }
+          }
+          int n_act = static_cast<int>(act_bgs.size());
+          if (n_act == 0) {
+            for (int bg = 0; bg < B_tot; ++bg) {
+              std::fill_n(W_all.data() + (static_cast<size_t>(bg) * K + k) * D_pad, D_pad, 0.0);
+            }
+            continue;
+          }
+
+          int P_act = n_act + 1;
+          try {
+            G_mat.assign(static_cast<size_t>(P_act) * P_act, 0.0);
+            RHS.assign(static_cast<size_t>(P_act) * D_pad, 0.0);
+          } catch (const std::bad_alloc&) {
+            oom_flag.store(1, std::memory_order_relaxed);
+            continue;
+          }
+
+          // Pass 2: assemble reduced normal equations exclusively on unpruned cells/columns
+          double n_k_act = 0.0;
+          active_cols[0] = 0;
+          for (int64_t i = 0; i < N; ++i) {
+            float rk = R[static_cast<size_t>(i) * K + k];
+            if (rk < 1e-6f) continue;
+            const int* b_row = &batch_id[static_cast<size_t>(i) * M];
+            bool cell_active = true;
+            for (int m = 0; m < M; ++m) {
+              int col = bg_to_col[B_off[m] + b_row[m]];
+              if (col < 0) { cell_active = false; break; }
+              active_cols[m + 1] = col;
+            }
+            if (!cell_active) continue;
+            double drk = static_cast<double>(rk);
+            n_k_act += drk;
+            const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
+            for (int a = 0; a <= M; ++a) {
+              int ca = active_cols[a];
+              for (int b = a; b <= M; ++b) {
+                int cb = active_cols[b];
+                G_mat[static_cast<size_t>(ca) * P_act + cb] += drk;
+              }
+              double* rhs_a = &RHS[static_cast<size_t>(ca) * D_pad];
+              for (int c = 0; c < D; ++c) rhs_a[c] += drk * static_cast<double>(zo[c]);
+            }
+          }
+
+          if (n_k_act < 1e-12) {
+            for (int bg = 0; bg < B_tot; ++bg) {
+              std::fill_n(W_all.data() + (static_cast<size_t>(bg) * K + k) * D_pad, D_pad, 0.0);
+            }
+            continue;
+          }
+
+          for (int a = 0; a < P_act; ++a) {
+            for (int b = a + 1; b < P_act; ++b) {
+              G_mat[static_cast<size_t>(b) * P_act + a] = G_mat[static_cast<size_t>(a) * P_act + b];
+            }
+          }
+          G_mat[0] += 1e-12;
+          for (int idx_a = 0; idx_a < n_act; ++idx_a) {
+            int bg = act_bgs[idx_a];
+            double ekb = n_k * Pr_b[bg];
+            double lam = (bg_lambda[bg] > 0.0) ? bg_lambda[bg] : std::max(lambda_min, alpha * ekb);
+            G_mat[static_cast<size_t>(idx_a + 1) * P_act + (idx_a + 1)] += lam;
+          }
+
+          try {
+            tiny_chol_solve(G_mat, P_act, RHS, D_pad);
+          } catch (const std::bad_alloc&) {
+            oom_flag.store(1, std::memory_order_relaxed);
+            continue;
+          }
+
+          for (int bg = 0; bg < B_tot; ++bg) {
+            double* dst = W_all.data() + (static_cast<size_t>(bg) * K + k) * D_pad;
+            int col = bg_to_col[bg];
+            if (col < 0) {
+              std::fill_n(dst, D_pad, 0.0);
+            } else {
+              std::memcpy(dst, &RHS[static_cast<size_t>(col) * D_pad],
+                          static_cast<size_t>(D_pad) * sizeof(double));
+            }
           }
         }
-        float ss = 0.0f;
-        for (int c = 0; c < D; ++c) {
-          float v = static_cast<float>(static_cast<double>(zo[c]) - sh[c]);
-          zc[c] = v;
-          ss += v * v;
+      }
+
+      if (oom_flag.load(std::memory_order_relaxed) != 0) {
+        stop("Out of memory while solving multi-covariate Harmony normal equations");
+      }
+
+      // Thread-local pre-allocated shift buffer (zero per-cell heap allocation!)
+#ifdef _OPENMP
+      #pragma omp parallel num_threads(T)
+#endif
+      {
+        std::vector<double> sh(D_pad, 0.0);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t i = 0; i < N; ++i) {
+          const float* ri = &R[static_cast<size_t>(i) * K];
+          const float* zo = &Z_orig[static_cast<size_t>(i) * D_pad];
+          float* zc = &Z_corr[static_cast<size_t>(i) * D_pad];
+          float* zn = &Z_cos[static_cast<size_t>(i) * D_pad];
+          std::fill(sh.begin(), sh.end(), 0.0);
+          for (int m = 0; m < M; ++m) {
+            int bg = B_off[m] + batch_id[static_cast<size_t>(i) * M + m];
+            const double* wb_mat = W_all.data() + static_cast<size_t>(bg) * K * D_pad;
+            for (int k = 0; k < K; ++k) {
+              float rk = ri[k];
+              if (rk < 1e-6f) continue;
+              double drk = static_cast<double>(rk);
+              const double* wk = wb_mat + static_cast<size_t>(k) * D_pad;
+#ifdef _OPENMP
+              #pragma omp simd
+#endif
+              for (int c = 0; c < D; ++c) sh[c] += drk * wk[c];
+            }
+          }
+          float ss = 0.0f;
+          for (int c = 0; c < D; ++c) {
+            float v = static_cast<float>(static_cast<double>(zo[c]) - sh[c]);
+            zc[c] = v;
+            ss += v * v;
+          }
+          for (int c = D; c < D_pad; ++c) { zc[c] = 0.0f; zn[c] = 0.0f; }
+          float inv = (ss > 1e-24f) ? (1.0f / std::sqrt(ss)) : 0.0f;
+          for (int c = 0; c < D; ++c) zn[c] = zc[c] * inv;
         }
-        for (int c = D; c < D_pad; ++c) { zc[c] = 0.0f; zn[c] = 0.0f; }
-        float inv = (ss > 1e-24f) ? (1.0f / std::sqrt(ss)) : 0.0f;
-        for (int c = 0; c < D; ++c) zn[c] = zc[c] * inv;
       }
     }
+
+    iter_done = h_it + 1;
     char det[64];
-    std::snprintf(det, sizeof(det), "iter %d/%d", h_it + 1, max_iter_harmony);
-    prog.set(h_it + 1, det, false);
+    std::snprintf(det, sizeof(det), "iter %d/%d", iter_done, max_iter_harmony);
+    prog.set(iter_done, det, false);
   } // end Harmony outer loop
 
   // Copy back to column-major R NumericMatrix
@@ -893,7 +1061,6 @@ List fast_harmony_cpp(const NumericMatrix& Z_in,       // N x D (PCA embeddings)
     }
   }
 
-  save_and_set_blas_threads(prev_blas);
   {
     char sum_buf[96];
     std::snprintf(sum_buf, sizeof(sum_buf), "%lld cells x %d dims (%d iters)",

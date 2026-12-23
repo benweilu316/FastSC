@@ -20,7 +20,7 @@ fastsc_shm_status <- function() {
   }
   script <- system.file("scripts", "fastsc_shm_stage.sh", package = "FastSC")
   out <- if (nzchar(script) && file.exists(script)) {
-    suppressWarnings(system2("bash", args = c(script, "status"), stdout = TRUE, stderr = TRUE))
+    suppressWarnings(system2("bash", args = shQuote(c(script, "status")), stdout = TRUE, stderr = TRUE))
   } else {
     character(0)
   }
@@ -35,11 +35,11 @@ fastsc_shm_status <- function() {
   }
   shm_avail <- NA_real_
   if (dir.exists("/dev/shm")) {
-    df_out <- suppressWarnings(system2("df", args = c("-BG", "--output=avail", "/dev/shm"), stdout = TRUE, stderr = FALSE))
+    df_out <- suppressWarnings(system2("df", args = shQuote(c("-BG", "--output=avail", "/dev/shm")), stdout = TRUE, stderr = FALSE))
     if (length(df_out) >= 2L) shm_avail <- as.numeric(gsub("[^0-9]", "", df_out[2L]))
   }
   rec_tmp <- if (nzchar(script) && file.exists(script)) {
-    suppressWarnings(system2("bash", args = c(script, "detect-fast-tmp", "20", "64", tempdir()), stdout = TRUE, stderr = FALSE))
+    suppressWarnings(system2("bash", args = shQuote(c(script, "detect-fast-tmp", "20", "64", tempdir())), stdout = TRUE, stderr = FALSE))
   } else {
     tempdir()
   }
@@ -84,14 +84,25 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
   }
   if (identical(action, "stage")) {
     if (is.null(src_dir) || !dir.exists(src_dir)) stop("src_dir not found: ", src_dir)
-    res <- system2(
-      "bash",
-      args = c(script, "stage", path.expand(src_dir), tag, as.character(as.integer(min_free_ram_gb))),
-      stdout = TRUE
+    stage_args <- c(
+      script, "stage", path.expand(src_dir), as.character(tag)[1L],
+      as.character(as.integer(min_free_ram_gb)), as.character(Sys.getpid())
     )
+    res <- system2("bash", args = shQuote(stage_args), stdout = TRUE)
+    rc <- attr(res, "status")
+    if (!is.null(rc) && !identical(as.integer(rc), 0L)) {
+      stop("fastsc_shm_stage.sh stage exited with non-zero status: ", rc)
+    }
+    if (length(res) < 1L || !nzchar(res[length(res)])) {
+      stop("fastsc_shm_stage.sh stage returned empty output.")
+    }
     return(res[length(res)])
   } else {
-    system2("bash", args = c(script, "release", tag))
+    rel_args <- c(script, "release", as.character(tag)[1L], as.character(Sys.getpid()))
+    rc <- system2("bash", args = shQuote(rel_args))
+    if (!identical(as.integer(rc), 0L)) {
+      stop("fastsc_shm_stage.sh release exited with non-zero status: ", rc)
+    }
     return(invisible(TRUE))
   }
 }
@@ -125,6 +136,8 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #'   (default `""`).
 #' @param dry_run Logical; if `TRUE`, returns the constructed command arguments
 #'   without executing (useful for verification and cross-platform tests).
+#' @param shm_tag Alphanumeric identifier for `/dev/shm/fastsc_<shm_tag>`
+#'   staging isolation across concurrent runs/genomes (default `"star_ref"`).
 #' @return A list with `status`, `command`, `matrix_dir`, and `summary_file`.
 #' @export
 fastsc_starsolo <- function(sample_id,
@@ -141,41 +154,49 @@ fastsc_starsolo <- function(sample_id,
                             features = "GeneFull_Ex50pAS",
                             star_bin = NULL,
                             barcode_suffix = "",
-                            dry_run = FALSE) {
+                            dry_run = FALSE,
+                            shm_tag = "star_ref") {
   chemistry <- match.arg(chemistry)
   shm_mode <- match.arg(shm_mode)
+  shm_tag <- as.character(shm_tag)[1L]
+  if (is.na(shm_tag) || !grepl("^[A-Za-z0-9._-]+$", shm_tag)) {
+    stop("Invalid shm_tag (allowed: A-Za-z0-9._-): ", shm_tag)
+  }
   script <- system.file("scripts", "fastsc_align.sh", package = "FastSC")
   if (!nzchar(script) || !file.exists(script)) {
     stop("Bundled fastsc_align.sh not found in FastSC installation.")
   }
   args <- c(
     script,
-    "--id", as.character(sample_id),
+    "--id", as.character(sample_id)[1L],
     "--r1", paste(path.expand(r1), collapse = ","),
     "--r2", paste(path.expand(r2), collapse = ","),
     "--genome", path.expand(genome_dir),
     "--whitelist", path.expand(whitelist),
     "--outdir", path.expand(out_dir),
     "--chemistry", chemistry,
-    "--threads", as.character(threads),
+    "--threads", as.character(threads)[1L],
     "--shm-mode", shm_mode,
+    "--shm-tag", shm_tag,
     "--features", features
   )
   if (isTRUE(keep_shm)) args <- c(args, "--keep-shm")
   if (isTRUE(keep_bam)) args <- c(args, "--keep-bam")
-  if (!is.null(star_bin) && nzchar(star_bin)) args <- c(args, "--star-bin", star_bin)
+  if (!is.null(star_bin) && nzchar(star_bin)) args <- c(args, "--star-bin", path.expand(star_bin))
   if (!is.null(barcode_suffix) && nzchar(barcode_suffix)) {
     args <- c(args, "--barcode-suffix", as.character(barcode_suffix)[1L])
   }
 
   matrix_dir <- file.path(path.expand(out_dir), "filtered_feature_bc_matrix")
   summary_file <- file.path(path.expand(out_dir), "fastsc_align_summary.tsv")
+  quoted_args <- shQuote(args)
+  cmd_str <- paste(c("bash", quoted_args), collapse = " ")
 
   if (isTRUE(dry_run)) {
     return(list(
       status       = 0L,
       dry_run      = TRUE,
-      command      = paste(c("bash", shQuote(args)), collapse = " "),
+      command      = cmd_str,
       args         = args,
       matrix_dir   = matrix_dir,
       summary_file = summary_file
@@ -184,14 +205,19 @@ fastsc_starsolo <- function(sample_id,
   if (!identical(Sys.info()[["sysname"]], "Linux")) {
     stop("fastsc_starsolo() execution is supported on Linux servers (use dry_run = TRUE to inspect commands).")
   }
-  rc <- system2("bash", args = args)
+  rc <- system2("bash", args = quoted_args)
   if (!identical(as.integer(rc), 0L)) {
     stop("fastsc_align.sh exited with non-zero status: ", rc)
+  }
+  req_files <- file.path(matrix_dir, c("barcodes.tsv.gz", "features.tsv.gz", "matrix.mtx.gz"))
+  if (!dir.exists(matrix_dir) || any(!file.exists(req_files)) ||
+      any(is.na(file.info(req_files)$size) | file.info(req_files)$size <= 0)) {
+    stop("fastsc_align.sh reported success, but required output matrix files are missing or empty in: ", matrix_dir)
   }
   list(
     status       = as.integer(rc),
     dry_run      = FALSE,
-    command      = paste(c("bash", shQuote(args)), collapse = " "),
+    command      = cmd_str,
     matrix_dir   = matrix_dir,
     summary_file = summary_file
   )

@@ -1,22 +1,23 @@
 #' 40-Core Zero-Dense Native Single-Cell Doublet Detection (Scrublet & Hybrid)
 #'
 #' Ultra-fast C++17/OpenMP doublet detection engine supporting two modes:
-#' * `"scrublet"` (default): Mathematically exact zero-dense Scrublet
-#'   (Wolock et al., *Cell Systems* 2019 / `scanpy.pp.scrublet`). Uses an exact
-#'   affine convex-combination identity (`Z_sim = wa * Z_a + wb * Z_b`) when
-#'   `log_transform = FALSE` and `umi_subsampling = 1.0`, projecting 100k+
-#'   simulated doublets in <1 ms at machine precision (`1e-15`) with zero dense
-#'   memory allocation, followed by 40-core `RcppHNSW::hnsw_knn` and exact
-#'   Bayesian posterior scoring.
+#' * `"scrublet"` (default): Zero-dense Scrublet supporting both
+#'   `reference = "scanpy"` (`scanpy.pp.scrublet` 1.11/1.13 normalization) and
+#'   `reference = "scrublet"` (original Wolock et al. 2019 full-transcriptome UMI
+#'   normalization and `log10(1 + ...)`). Uses a unified PCA projection operator
+#'   (`Z_obs = A_obs * V` and `Z_sim = A_sim * V`) and an exact affine
+#'   convex-combination identity when `log_transform = FALSE` and
+#'   `umi_subsampling = 1.0`.
 #' * `"hybrid"`: `scDblFinder`-inspired zero-dependency C++ classifier combining
 #'   multi-scale Gaussian-weighted kNN doublet density, local obs/sim distance
 #'   ratio, and strongly regularized depth features via 2-round iteratively
-#'   decontaminated L2-regularized IRLS with exact Bayesian prior calibration.
+#'   decontaminated L2-regularized IRLS with Bayesian prior calibration.
 #'
-#' Automatically handles multi-sample cohorts via `batch_var` (running strictly
-#' per-sample without cross-sample contamination), safely skips ultra-small
-#' samples (`< min_cells_sample`), and includes an overload physical guard to
-#' prevent catastrophic over-calling on high-capture samples (e.g., 47k cells).
+#' Automatically handles multi-sample cohorts via `batch_var` (strictly aligned
+#' by cell name when named, running per-sample without cross-sample
+#' contamination), safely skips ultra-small samples (`< min_cells_sample`), and
+#' includes an overload physical guard to prevent catastrophic over-calling on
+#' high-capture samples.
 #'
 #' @param obj A `Seurat`, `SingleCellExperiment`, `dgCMatrix`, or named `list`
 #'   of per-sample `dgCMatrix` count matrices.
@@ -24,9 +25,14 @@
 #'   (default `"RNA"`).
 #' @param method Detection engine: `"scrublet"` (exact zero-dense Scrublet) or
 #'   `"hybrid"` (`scDblFinder`-inspired multi-scale decontaminated classifier).
+#' @param reference Normalization reference convention: `"scanpy"` (default,
+#'   matches `scanpy.pp.scrublet` 1.11/1.13: median total-UMI normalization
+#'   before `log1p` when `log_transform = TRUE`, then HVG 1e6 normalization) or
+#'   `"scrublet"` (original Wolock et al. 2019: full-transcriptome total UMI
+#'   normalization to 1e6 and `log10(1 + ...)` when `log_transform = TRUE`).
 #' @param batch_var Optional sample/batch column name in `obj@meta.data` (or
-#'   a character/factor vector of length `ncol(obj)`) for strict per-sample
-#'   doublet detection.
+#'   a character/factor vector of length `ncol(obj)`; if named, strictly aligned
+#'   to cell IDs) for strict per-sample doublet detection.
 #' @param expected_doublet_rate Numeric prior doublet rate in `(0, 0.5)`, or
 #'   `"auto"` (default) which uses the 10X/SeekGene Poisson loading curve
 #'   `min(0.12, max(0.03, (n_cells / 1000) * 0.008))`.
@@ -45,9 +51,9 @@
 #'   for bimodal threshold estimation & hybrid calibration (default `10000L`;
 #'   all simulated doublets remain indexed for zero-bias density).
 #' @param knn_backend Nearest-neighbor engine: `"ivf"` (default, FastSC native
-#'   FAISS-inspired contiguous IVF-Flat SIMD Exact-KNN — 10-30x faster than
-#'   HNSW on high-k doublet graphs with >99.3% recall) or `"hnsw"` (`RcppHNSW`).
-#' @param log_transform Logical; apply `log1p()` before HVG normalization and PCA
+#'   FAISS-inspired contiguous IVF-Flat SIMD KNN — exact for `N <= 4000`,
+#'   multi-probe IVF-Flat for larger datasets) or `"hnsw"` (`RcppHNSW`).
+#' @param log_transform Logical; apply log transform before PCA
 #'   (default `FALSE`, matching `scanpy.pp.scrublet`).
 #' @param mean_center Logical; center genes before PCA (default `TRUE`).
 #' @param normalize_variance Logical; scale genes to unit variance before PCA
@@ -77,7 +83,7 @@
 #'   list with:
 #'   * `results`: Per-cell `data.frame` (`cell_id`, `batch`, `doublet_score`,
 #'     `scrublet_score`, `doublet_error`, `z_score`, `predicted_doublet`).
-#'   * `sample_summary`: Per-sample summary table (`batch`, `n_cells`,
+#'   * `sample_summary`: Per-sample summary table (`batch`, `n_cells`, `n_hvg`,
 #'     `expected_rate`, `threshold`, `threshold_source`, `n_doublets`,
 #'     `detected_rate`, `detectable_fraction`, `sec`).
 #'   * `timings`: Total elapsed wall-clock seconds.
@@ -107,9 +113,11 @@ fastsc_doublet <- function(obj,
                            add_to_meta = FALSE,
                            threads = NULL,
                            seed = 42L,
-                           progress = NULL) {
+                           progress = NULL,
+                           reference = c("scanpy", "scrublet")) {
   method <- match.arg(method)
   knn_backend <- match.arg(knn_backend)
+  reference <- match.arg(reference)
   t_all <- proc.time()[3]
   mode_hybrid <- identical(method, "hybrid")
   show_prog <- .fastsc_use_progress(progress)
@@ -155,8 +163,8 @@ fastsc_doublet <- function(obj,
         batch             = rep(as.character(batch_label), nc),
         doublet_score     = rep(0.0, nc),
         scrublet_score    = rep(0.0, nc),
-        doublet_error     = rep(0.0, nc),
-        z_score           = rep(0.0, nc),
+        doublet_error     = rep(NA_real_, nc),
+        z_score           = rep(NA_real_, nc),
         predicted_doublet = rep(FALSE, nc),
         stringsAsFactors  = FALSE
       )
@@ -199,8 +207,8 @@ fastsc_doublet <- function(obj,
     th_cmp <- fastsc_threads(threads, track = "compute", n_cells = nc)
     th_lat <- fastsc_threads(threads, track = "latency", n_cells = nc)
 
-    # 1. Zero-dense HVG + CholeskyQR2 SVD + 0.5 ms affine virtual doublet projection
-    #    (uses zero-copy col_idx1 view directly on full sparse matrix — zero sub-matrix copy!)
+    # 1. Zero-dense HVG + CholeskyQR2 SVD + unified affine virtual doublet projection
+    #    Skips unused sorted_union_count depth work in default Scrublet mode!
     pca_res <- fast_doublet_pca_cpp(
       counts_mat         = mat,
       n_pcs              = npcs_use,
@@ -218,7 +226,9 @@ fastsc_doublet <- function(obj,
       q_iter             = 3L,
       n_threads          = th_cmp,
       seed               = as.integer(sample_seed),
-      col_idx1           = if (use_view) as.integer(col_idx) else integer(0)
+      col_idx1           = if (use_view) as.integer(col_idx) else integer(0),
+      reference          = reference,
+      compute_sim_depth  = mode_hybrid
     )
 
     n_obs <- pca_res$n_obs
@@ -235,8 +245,7 @@ fastsc_doublet <- function(obj,
     k_query <- min(k_adj + 1L, n_obs + n_sim - 1L)
     k_adj <- min(k_adj, k_query)
 
-    # 2. 40-core parallel KNN on FULL (obs + sim) manifold,
-    #    querying all obs + up to max_sim_query random sim!
+    # 2. 40-core parallel KNN on FULL (obs + sim) manifold
     n_sim_q <- if (is.finite(max_sim_query) && max_sim_query > 0) {
       min(n_sim, as.integer(max_sim_query))
     } else {
@@ -327,6 +336,9 @@ fastsc_doublet <- function(obj,
 
   if (is.list(obj) && !base::isS4(obj) && length(obj) >= 1L &&
       all(vapply(obj, function(x) base::inherits(x, "Matrix") || is.matrix(x), logical(1L)))) {
+    if (!is.null(batch_var)) {
+      warning("batch_var is ignored when obj is already a list of per-sample matrices.")
+    }
     nms <- names(obj)
     if (is.null(nms)) nms <- paste0("Sample_", seq_along(obj))
     per_res <- lapply(seq_along(obj), function(k) {
@@ -340,17 +352,31 @@ fastsc_doublet <- function(obj,
     orig_cell_order <- cells_all
     N_all <- length(cells_all)
 
-    # Resolve batch vector
+    # Resolve batch vector with strict cell-name alignment (P0-02!)
     bvec <- NULL
     if (!is.null(batch_var)) {
-      if (length(batch_var) == 1L && is.character(batch_var)) {
+      if (length(batch_var) == 1L && is.character(batch_var) && is.null(names(batch_var))) {
         md <- .fastsc_get_metadata(obj, cells = cells_all)
         if (is.null(md) || !(batch_var %in% colnames(md))) {
           stop("batch_var '", batch_var, "' not found in object metadata.")
         }
+        if (!is.null(base::rownames(md)) && anyNA(base::match(cells_all, base::rownames(md)))) {
+          stop("Object metadata rownames do not cover all cells in assay '", assay, "'.")
+        }
         bvec <- as.character(md[[batch_var]])
       } else if (length(batch_var) == N_all) {
-        bvec <- as.character(batch_var)
+        if (!is.null(names(batch_var))) {
+          if (anyDuplicated(names(batch_var)) > 0L) {
+            stop("Duplicate cell names detected in batch_var.")
+          }
+          idx <- base::match(cells_all, names(batch_var))
+          if (anyNA(idx)) {
+            stop("Named batch_var does not match all cell IDs in object; refusing silent positional fallback.")
+          }
+          bvec <- as.character(batch_var[idx])
+        } else {
+          bvec <- as.character(batch_var)
+        }
       } else {
         stop("batch_var must be a metadata column name or vector of length ncol(obj).")
       }
@@ -462,7 +488,11 @@ fastsc_doublet <- function(obj,
     ord <- match(orig_cell_order, res_df$cell_id)
     if (!anyNA(ord)) res_df <- res_df[ord, , drop = FALSE]
   }
-  rownames(res_df) <- res_df$cell_id
+  rownames(res_df) <- if (anyDuplicated(res_df$cell_id) > 0L) {
+    make.unique(res_df$cell_id)
+  } else {
+    res_df$cell_id
+  }
 
   if (isTRUE(add_to_meta)) {
     if (base::inherits(obj, "Seurat")) {
@@ -471,9 +501,12 @@ fastsc_doublet <- function(obj,
       obj@meta.data[rownames(res_df), "scrublet_score"]    <- res_df$scrublet_score
       return(obj)
     } else if (base::inherits(obj, "SummarizedExperiment")) {
-      SummarizedExperiment::colData(obj)$doublet_score     <- res_df$doublet_score
-      SummarizedExperiment::colData(obj)$predicted_doublet <- res_df$predicted_doublet
-      SummarizedExperiment::colData(obj)$scrublet_score    <- res_df$scrublet_score
+      sce_cells <- colnames(obj)
+      idx_m <- if (!is.null(sce_cells)) base::match(sce_cells, res_df$cell_id) else seq_len(nrow(res_df))
+      if (anyNA(idx_m)) stop("Failed to align doublet results back to SingleCellExperiment colnames.")
+      SummarizedExperiment::colData(obj)$doublet_score     <- res_df$doublet_score[idx_m]
+      SummarizedExperiment::colData(obj)$predicted_doublet <- res_df$predicted_doublet[idx_m]
+      SummarizedExperiment::colData(obj)$scrublet_score    <- res_df$scrublet_score[idx_m]
       return(obj)
     }
   }
@@ -482,6 +515,7 @@ fastsc_doublet <- function(obj,
     results        = res_df,
     sample_summary = sm_df,
     method         = method,
+    reference      = reference,
     timings        = list(total_sec = proc.time()[3] - t_all)
   )
 }

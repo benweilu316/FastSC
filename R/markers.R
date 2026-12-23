@@ -1,3 +1,25 @@
+# Internal strict cell-name alignment helper (never silently falls back to positional order!)
+.fastsc_align_named_vector <- function(vec, cells, arg_name = "group_vec") {
+  N <- length(cells)
+  if (length(vec) != N) {
+    stop(arg_name, " length (", length(vec), ") must equal total cell count N (", N, ").")
+  }
+  nms <- names(vec)
+  if (!is.null(nms)) {
+    if (anyDuplicated(nms) > 0L) {
+      stop("Duplicate cell names detected in ", arg_name, ".")
+    }
+    idx <- base::match(cells, nms)
+    if (anyNA(idx)) {
+      n_miss <- sum(is.na(idx))
+      stop(arg_name, " has names, but ", n_miss, " of ", N,
+           " cell IDs in the count matrix could not be matched; refusing silent positional fallback.")
+    }
+    return(vec[idx])
+  }
+  vec
+}
+
 #' Zero-Copy Multi-Layer Exact Wilcoxon Differential Expression (2-Group / GSEA Mode)
 #'
 #' Drop-in ultra-fast exact replacement for `Seurat::FindMarkers()` between any
@@ -66,17 +88,23 @@ fastsc_find_markers <- function(obj,
   th <- fastsc_threads(threads, track = "latency", n_cells = N)
 
   if (!is.null(group_vec)) {
-    if (length(group_vec) != N) stop("group_vec length must equal total cell count N.")
-    if (!is.null(names(group_vec)) && !is.null(cells) && all(cells %in% names(group_vec))) {
-      grp_raw <- as.character(group_vec[cells])
-    } else {
-      grp_raw <- as.character(group_vec)
-    }
+    grp_raw <- as.character(.fastsc_align_named_vector(group_vec, cells, "group_vec"))
   } else if (base::inherits(obj, "Seurat")) {
-    grp_raw <- if (is.null(group.by)) {
-      as.character(SeuratObject::Idents(obj)[cells])
+    if (is.null(group.by)) {
+      id_v <- SeuratObject::Idents(obj)
+      if (!is.null(names(id_v)) && anyNA(base::match(cells, names(id_v)))) {
+        stop("Idents(obj) names do not cover all cells in assay '", assay, "'.")
+      }
+      grp_raw <- as.character(id_v[cells])
     } else {
-      as.character(obj@meta.data[cells, group.by])
+      md <- obj@meta.data
+      if (!(group.by %in% base::colnames(md))) {
+        stop("group.by column '", group.by, "' not found in obj@meta.data.")
+      }
+      if (!is.null(base::rownames(md)) && anyNA(base::match(cells, base::rownames(md)))) {
+        stop("obj@meta.data rownames do not cover all cells in assay '", assay, "'.")
+      }
+      grp_raw <- as.character(md[cells, group.by])
     }
   } else if (base::inherits(obj, "SummarizedExperiment")) {
     md <- .fastsc_get_metadata(obj, cells = cells)
@@ -200,14 +228,24 @@ fastsc_find_all_markers <- function(obj,
   th <- fastsc_threads(threads, track = "latency", n_cells = N)
 
   if (!is.null(group_vec)) {
-    if (length(group_vec) != N) stop("group_vec length must equal total cell count N.")
-    if (!is.null(names(group_vec)) && !is.null(cells) && all(cells %in% names(group_vec))) {
-      grp_raw <- group_vec[cells]
-    } else {
-      grp_raw <- group_vec
-    }
+    grp_raw <- .fastsc_align_named_vector(group_vec, cells, "group_vec")
   } else if (base::inherits(obj, "Seurat")) {
-    grp_raw <- if (is.null(group.by)) SeuratObject::Idents(obj)[cells] else obj@meta.data[cells, group.by]
+    if (is.null(group.by)) {
+      id_v <- SeuratObject::Idents(obj)
+      if (!is.null(names(id_v)) && anyNA(base::match(cells, names(id_v)))) {
+        stop("Idents(obj) names do not cover all cells in assay '", assay, "'.")
+      }
+      grp_raw <- id_v[cells]
+    } else {
+      md <- obj@meta.data
+      if (!(group.by %in% base::colnames(md))) {
+        stop("group.by column '", group.by, "' not found in obj@meta.data.")
+      }
+      if (!is.null(base::rownames(md)) && anyNA(base::match(cells, base::rownames(md)))) {
+        stop("obj@meta.data rownames do not cover all cells in assay '", assay, "'.")
+      }
+      grp_raw <- md[cells, group.by]
+    }
   } else if (base::inherits(obj, "SummarizedExperiment")) {
     md <- .fastsc_get_metadata(obj, cells = cells)
     if (is.null(group.by) || !(group.by %in% base::colnames(md))) {
@@ -235,10 +273,23 @@ fastsc_find_all_markers <- function(obj,
     show_progress  = .fastsc_use_progress(progress)
   )
 
+  # P0-26: Compute Bonferroni & per-group BH FDR across ALL G genes BEFORE threshold filtering
+  # so FDR never shifts when changing logfc.threshold / min.pct / only.pos!
+  p_adj_bonf <- pmin(1.0, res$p_val * G)
+  p_adj_fdr <- if (isTRUE(extra_cols)) {
+    stats::ave(res$p_val, res$group_idx, FUN = function(p) stats::p.adjust(p, method = "BH"))
+  } else {
+    NULL
+  }
+
   keep <- (pmax(res$pct.1, res$pct.2) >= min.pct) &
     if (isTRUE(only.pos)) (res$avg_log2FC >= logfc.threshold) else (abs(res$avg_log2FC) >= logfc.threshold)
-  res <- res[keep, , drop = FALSE]
-  if (nrow(res) == 0L) {
+  if (min.cells.gene > 0L) {
+    keep <- keep & ((res$pct.1 > 0) | (res$pct.2 > 0))
+  }
+
+  idx <- which(keep)
+  if (length(idx) == 0L) {
     empty <- data.frame(
       p_val = numeric(0), avg_log2FC = numeric(0), pct.1 = numeric(0),
       pct.2 = numeric(0), p_val_adj = numeric(0),
@@ -252,21 +303,21 @@ fastsc_find_all_markers <- function(obj,
   }
 
   out <- data.frame(
-    p_val      = res$p_val,
-    avg_log2FC = res$avg_log2FC,
-    pct.1      = round(res$pct.1, 3),
-    pct.2      = round(res$pct.2, 3),
-    p_val_adj  = pmin(1.0, res$p_val * G),
-    cluster    = factor(levels(grp_fac)[res$group_idx], levels = levels(grp_fac)),
-    gene       = genes[res$gene_idx],
+    p_val      = res$p_val[idx],
+    avg_log2FC = res$avg_log2FC[idx],
+    pct.1      = round(res$pct.1[idx], 3),
+    pct.2      = round(res$pct.2[idx], 3),
+    p_val_adj  = p_adj_bonf[idx],
+    cluster    = factor(levels(grp_fac)[res$group_idx[idx]], levels = levels(grp_fac)),
+    gene       = genes[res$gene_idx[idx]],
     stringsAsFactors = FALSE
   )
   if (isTRUE(extra_cols)) {
-    out$auc <- res$auc
-    out$log10_p_val <- res$log10_p_val
-    out$fdr <- stats::ave(res$p_val, res$group_idx, FUN = function(p) stats::p.adjust(p, method = "BH"))
+    out$auc <- res$auc[idx]
+    out$log10_p_val <- res$log10_p_val[idx]
+    out$fdr <- p_adj_fdr[idx]
   }
-  ord <- base::order(out$cluster, res$log10_p_val, -out$avg_log2FC)
+  ord <- base::order(out$cluster, res$log10_p_val[idx], -out$avg_log2FC)
   out <- out[ord, , drop = FALSE]
   base::rownames(out) <- make.unique(out$gene)
   out

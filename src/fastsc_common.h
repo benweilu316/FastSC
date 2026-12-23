@@ -54,16 +54,18 @@ inline bool stdout_is_tty() {
 }
 
 // ============================================================================
-// FastSC v3.3.0 — Lock-Free, OpenMP-Safe Dual-Mode Console Progress Bar
+// FastSC v3.3.1 — Lock-Free, OpenMP-Safe Dual-Mode Console Progress Bar
 //   * Interactive RStudio Console / TTY: smooth in-place `\r` refresh (>=150ms)
 //     with zero trailing garbage, elapsed time, throughput & ETA.
 //   * Non-interactive redirected log (Rscript > file.log with fastsc.progress=TRUE):
 //     clean newline milestone lines (every 20% or >= 4s) with zero `\r` clutter.
-//   * OpenMP safety guarantee:
-//     - Worker threads ONLY touch `std::atomic<int64_t>` (`add()`).
-//     - Rprintf / R_FlushConsole ONLY execute on thread 0 (`omp_get_thread_num()==0`).
-//     - Rcpp::checkUserInterrupt() is NEVER called inside parallel regions; call
-//       `check_interrupt()` only at serial wave/batch boundaries!
+//   * Strict OpenMP / R-API safety guarantee (v3.3.1 P0 fix):
+//     - Worker threads (including thread 0 inside `#pragma omp parallel`) ONLY
+//       touch `std::atomic<int64_t>` via `noexcept add()`.
+//     - `Rprintf()` / `R_FlushConsole()` (which internally invoke
+//       `R_CheckUserInterrupt()` every 100 calls in R's `printutils.c`) are NEVER
+//       called inside OpenMP regions or destructors — ONLY via `set()`,
+//       `render_current()`, or `finish()` on the R main thread at serial sync points!
 // ============================================================================
 class FastSCProgress {
 public:
@@ -94,29 +96,25 @@ public:
     }
   }
 
-  ~FastSCProgress() {
-    if (enabled_ && shown_ && !finished_) {
-      if (cr_mode_) {
-        Rprintf("\n");
-        R_FlushConsole();
-      }
-    }
-  }
+  // Destructor must NEVER invoke Rprintf/R_FlushConsole (longjmp during unwind = UB)
+  ~FastSCProgress() noexcept = default;
 
-  // Thread-safe atomic increment (safe inside #pragma omp parallel!)
-  inline void add(int64_t delta, const char* detail = nullptr) {
+  // Thread-safe noexcept atomic increment ONLY (100% safe inside #pragma omp parallel!)
+  inline void add(int64_t delta, const char* detail = nullptr) noexcept {
+    (void)detail;
     if (!enabled_) return;
-    int64_t cur = done_.fetch_add(delta, std::memory_order_relaxed) + delta;
-#ifdef _OPENMP
-    if (omp_get_thread_num() == 0) {
-      maybe_render(cur, detail);
-    }
-#else
-    maybe_render(cur, detail);
-#endif
+    done_.fetch_add(delta, std::memory_order_relaxed);
   }
 
-  // Serial-point update (call outside OpenMP regions; optionally checks R interrupt)
+  // Serial-point render of current atomic counter (call ONLY on R main thread
+  // OUTSIDE OpenMP parallel regions and when no background thread holds R pointers!)
+  inline void render_current(const char* detail = nullptr, bool do_check_interrupt = true) {
+    if (do_check_interrupt) Rcpp::checkUserInterrupt();
+    if (!enabled_) return;
+    maybe_render(done_.load(std::memory_order_relaxed), detail);
+  }
+
+  // Serial-point update (call ONLY outside OpenMP regions; optionally checks R interrupt)
   inline void set(int64_t cur, const char* detail = nullptr, bool do_check_interrupt = true) {
     if (do_check_interrupt) Rcpp::checkUserInterrupt();
     if (!enabled_) return;
@@ -271,12 +269,16 @@ private:
 };
 
 // Portable OpenMP thread count helper
-// Respects explicit per-call n_threads up to hardware logical cores (omp_get_num_procs),
-// so fastsc_set_threads(16L) sets the default without silently clamping explicit threads = 32L!
+// Respects explicit per-call n_threads, hardware procs, and OMP_THREAD_LIMIT.
 inline int effective_threads(int n_threads) {
 #ifdef _OPENMP
-  int hw_max = std::max(1, std::max(omp_get_num_procs(), omp_get_max_threads()));
-  if (n_threads <= 0) return std::max(1, omp_get_max_threads());
+  int procs = std::max(1, omp_get_num_procs());
+  int lim   = omp_get_thread_limit();
+  int hw_max = (lim > 0 && lim < procs) ? lim : procs;
+  if (n_threads <= 0) {
+    int def_t = std::max(1, omp_get_max_threads());
+    return std::max(1, std::min(def_t, hw_max));
+  }
   return std::max(1, std::min(n_threads, hw_max));
 #else
   (void)n_threads;
@@ -311,6 +313,15 @@ inline int save_and_set_blas_threads(int n) {
 }
 #endif
 
+// Exception-safe RAII guard for OpenBLAS thread count restoration
+struct BlasThreadGuard {
+  int prev;
+  explicit BlasThreadGuard(int n) noexcept : prev(save_and_set_blas_threads(n)) {}
+  ~BlasThreadGuard() noexcept { save_and_set_blas_threads(prev); }
+  BlasThreadGuard(const BlasThreadGuard&) = delete;
+  BlasThreadGuard& operator=(const BlasThreadGuard&) = delete;
+};
+
 // Zero-copy view into an R Matrix::dgCMatrix (64-bit safe col aggregation across K layers)
 struct CSCView {
   int nrow;
@@ -331,6 +342,9 @@ inline std::vector<CSCView> extract_csc_list(const Rcpp::List& counts_list,
   for (int k = 0; k < K; ++k) {
     Rcpp::S4 mat = counts_list[k];
     Rcpp::IntegerVector dims = mat.slot("Dim");
+    if (dims.size() < 2 || dims[0] < 0 || dims[1] < 0) {
+      Rcpp::stop("Invalid dgCMatrix Dim slot in counts_list");
+    }
     if (G_out < 0) {
       G_out = dims[0];
     } else if (dims[0] != G_out) {
@@ -339,6 +353,15 @@ inline std::vector<CSCView> extract_csc_list(const Rcpp::List& counts_list,
     Rcpp::IntegerVector i_vec = mat.slot("i");
     Rcpp::IntegerVector p_vec = mat.slot("p");
     Rcpp::NumericVector x_vec = mat.slot("x");
+    if (p_vec.size() != dims[1] + 1) {
+      Rcpp::stop("Corrupt dgCMatrix: length(p) != ncol + 1");
+    }
+    if (i_vec.size() != x_vec.size()) {
+      Rcpp::stop("Corrupt dgCMatrix: length(i) != length(x)");
+    }
+    if (p_vec[0] != 0 || p_vec[dims[1]] != i_vec.size()) {
+      Rcpp::stop("Corrupt dgCMatrix: p endpoints do not match nnz");
+    }
     views[k].nrow = dims[0];
     views[k].ncol = dims[1];
     views[k].i = i_vec.begin();
@@ -356,7 +379,22 @@ inline void normal_twosided_p(double abs_z, double& p_out, double& log10_p_out) 
   static constexpr double INV_SQRT2 = 0.70710678118654752440084436210485;
   static constexpr double INV_LN10  = 0.43429448190325182765112891891661;
   static constexpr double HALF_LN_HALF_PI = 0.22579135264472743236309761494744; // 0.5*ln(pi/2)
-  if (!std::isfinite(abs_z) || abs_z <= 0.0) {
+  if (std::isnan(abs_z)) {
+    p_out = NA_REAL;
+    log10_p_out = NA_REAL;
+    return;
+  }
+  if (std::isinf(abs_z)) {
+    if (abs_z > 0.0) {
+      p_out = 0.0;
+      log10_p_out = R_NegInf;
+    } else {
+      p_out = 1.0;
+      log10_p_out = 0.0;
+    }
+    return;
+  }
+  if (abs_z <= 0.0) {
     p_out = 1.0;
     log10_p_out = 0.0;
     return;
@@ -380,10 +418,17 @@ inline void normal_twosided_p(double abs_z, double& p_out, double& log10_p_out) 
 
 // Pure-C++ upper-triangular Cholesky factorization for tiny L x L SPD Gram matrices
 // Zero OpenBLAS/LAPACK calls -> 100% immune to OpenMP + libopenblasp deadlocks.
-inline bool tiny_chol_upper(const std::vector<double>& G, int L, std::vector<double>& R) {
+// When strict = true, returns false on rank-deficient/non-SPD matrices instead of clamping jitter.
+inline bool tiny_chol_upper(const std::vector<double>& G, int L, std::vector<double>& R,
+                            bool strict = false) {
   R.assign(static_cast<size_t>(L) * L, 0.0);
   double max_diag = 0.0;
-  for (int i = 0; i < L; ++i) max_diag = std::max(max_diag, G[static_cast<size_t>(i) * L + i]);
+  for (int i = 0; i < L; ++i) {
+    double d = G[static_cast<size_t>(i) * L + i];
+    if (!std::isfinite(d)) return false;
+    max_diag = std::max(max_diag, d);
+  }
+  if (strict && max_diag <= 0.0) return false;
   double jitter = std::max(1e-30, max_diag * 1e-14);
   for (int i = 0; i < L; ++i) {
     for (int j = i; j < L; ++j) {
@@ -392,7 +437,10 @@ inline bool tiny_chol_upper(const std::vector<double>& G, int L, std::vector<dou
         s -= R[static_cast<size_t>(k) * L + i] * R[static_cast<size_t>(k) * L + j];
       }
       if (i == j) {
-        if (s <= jitter) s = jitter;
+        if (!std::isfinite(s) || s <= jitter) {
+          if (strict) return false;
+          s = jitter;
+        }
         R[static_cast<size_t>(i) * L + i] = std::sqrt(s);
       } else {
         R[static_cast<size_t>(i) * L + j] = s / R[static_cast<size_t>(i) * L + i];
@@ -461,10 +509,56 @@ inline void matmul_sq(const std::vector<double>& A, const std::vector<double>& B
 }
 
 // Double-precision CholeskyQR2 for tall-skinny row-major float matrix Z (N x L)
+// Falls back to exact double-precision Householder QR (arma::qr_econ) if Gram is rank-deficient
+// or L > N, preventing 1e7 jitter amplification on ill-conditioned inputs.
 inline void cholqr2_rows_inplace(std::vector<float>& Z, int64_t N, int L, int T,
                                  std::vector<double>* R_out = nullptr) {
+  if (L <= 0 || N <= 0) return;
+
+  auto householder_fallback = [&]() {
+    int64_t K = std::min<int64_t>(N, L);
+    arma::mat A(static_cast<arma::uword>(N), static_cast<arma::uword>(L), arma::fill::zeros);
+    for (int64_t j = 0; j < N; ++j) {
+      const float* zr = &Z[static_cast<size_t>(j) * L];
+      for (int c = 0; c < L; ++c) A(static_cast<arma::uword>(j), static_cast<arma::uword>(c)) = static_cast<double>(zr[c]);
+    }
+    arma::mat Q_arm, R_arm;
+    bool qr_ok = arma::qr_econ(Q_arm, R_arm, A);
+    if (!qr_ok) {
+      // Zero-safe last resort
+      std::fill(Z.begin(), Z.end(), 0.0f);
+      if (R_out != nullptr) R_out->assign(static_cast<size_t>(L) * L, 0.0);
+      return;
+    }
+    for (int64_t j = 0; j < N; ++j) {
+      float* zr = &Z[static_cast<size_t>(j) * L];
+      for (int c = 0; c < L; ++c) {
+        zr[c] = (c < K && static_cast<arma::uword>(c) < Q_arm.n_cols)
+          ? static_cast<float>(Q_arm(static_cast<arma::uword>(j), static_cast<arma::uword>(c)))
+          : 0.0f;
+      }
+    }
+    if (R_out != nullptr) {
+      R_out->assign(static_cast<size_t>(L) * L, 0.0);
+      for (arma::uword i = 0; i < R_arm.n_rows && i < static_cast<arma::uword>(L); ++i) {
+        for (arma::uword c = 0; c < R_arm.n_cols && c < static_cast<arma::uword>(L); ++c) {
+          (*R_out)[static_cast<size_t>(i) * L + c] = R_arm(i, c);
+        }
+      }
+    }
+  };
+
+  if (static_cast<int64_t>(L) > N) {
+    householder_fallback();
+    return;
+  }
+
   std::vector<double> R_tot(static_cast<size_t>(L) * L, 0.0);
   for (int i = 0; i < L; ++i) R_tot[static_cast<size_t>(i) * L + i] = 1.0;
+
+  // Backup initial Z in case pass 0 fails strict Cholesky so Householder gets unmodified input
+  std::vector<float> Z_backup;
+  bool chol_ok = true;
 
   for (int pass = 0; pass < 2; ++pass) {
     std::vector<std::vector<double>> G_loc(T, std::vector<double>(static_cast<size_t>(L) * L, 0.0));
@@ -473,20 +567,22 @@ inline void cholqr2_rows_inplace(std::vector<float>& Z, int64_t N, int L, int T,
 #endif
     {
       int tid = current_thread_id();
-      double* Gl = G_loc[tid].data();
+      if (tid < T) {
+        double* Gl = G_loc[tid].data();
 #ifdef _OPENMP
-      #pragma omp for schedule(static)
+        #pragma omp for schedule(static)
 #endif
-      for (int64_t j = 0; j < N; ++j) {
-        const float* zr = &Z[static_cast<size_t>(j) * L];
-        for (int a = 0; a < L; ++a) {
-          double za = static_cast<double>(zr[a]);
-          double* row_g = Gl + static_cast<size_t>(a) * L;
+        for (int64_t j = 0; j < N; ++j) {
+          const float* zr = &Z[static_cast<size_t>(j) * L];
+          for (int a = 0; a < L; ++a) {
+            double za = static_cast<double>(zr[a]);
+            double* row_g = Gl + static_cast<size_t>(a) * L;
 #ifdef _OPENMP
-          #pragma omp simd
+            #pragma omp simd
 #endif
-          for (int b = a; b < L; ++b) {
-            row_g[b] += za * static_cast<double>(zr[b]);
+            for (int b = a; b < L; ++b) {
+              row_g[b] += za * static_cast<double>(zr[b]);
+            }
           }
         }
       }
@@ -501,7 +597,13 @@ inline void cholqr2_rows_inplace(std::vector<float>& Z, int64_t N, int L, int T,
       }
     }
     std::vector<double> R_step, Rinv;
-    tiny_chol_upper(G, L, R_step);
+    if (!tiny_chol_upper(G, L, R_step, /*strict=*/true)) {
+      chol_ok = false;
+      break;
+    }
+    if (pass == 0 && R_out != nullptr) {
+      Z_backup = Z;
+    }
     invert_upper(R_step, L, Rinv);
 
     std::vector<double> Rinv_T(static_cast<size_t>(L) * L, 0.0);
@@ -538,26 +640,30 @@ inline void cholqr2_rows_inplace(std::vector<float>& Z, int64_t N, int L, int T,
       R_tot = std::move(R_new);
     }
   }
+
+  if (!chol_ok) {
+    if (!Z_backup.empty()) Z = std::move(Z_backup);
+    householder_fallback();
+    return;
+  }
   if (R_out != nullptr) *R_out = std::move(R_tot);
 }
 
-// Orthonormalize an N x P double matrix via modified Gram-Schmidt with rank pruning
-// Returns row-major Q_out (N x r_eff, float) for zero-dense FWL covariate projection.
+// Orthonormalize an N x P double matrix via two-pass Modified Gram-Schmidt with rank pruning
+// Double-precision overload (avoids catastrophic cancellation in FWL near-collinear regression)
 inline int orthonormalize_covariates(const Rcpp::NumericMatrix& cov_mat,
                                      int64_t N,
                                      int T,
-                                     std::vector<float>& Q_out) {
+                                     std::vector<double>& Q_out) {
   int P = cov_mat.ncol();
   if (P <= 0) {
     Q_out.clear();
     return 0;
   }
-  // Build column-major double columns: [intercept, standardized cov_1, ..., cov_P]
   int M = P + 1;
   std::vector<std::vector<double>> cols;
   cols.reserve(M);
 
-  // Column 0: constant intercept 1/sqrt(N)
   double inv_sqN = 1.0 / std::sqrt(static_cast<double>(N));
   cols.emplace_back(static_cast<size_t>(N), inv_sqN);
 
@@ -582,7 +688,6 @@ inline int orthonormalize_covariates(const Rcpp::NumericMatrix& cov_mat,
     double inv_n = 1.0 / std::sqrt(norm2);
     for (int64_t j = 0; j < N; ++j) v[j] *= inv_n;
 
-    // Two-pass Modified Gram-Schmidt against all previously accepted orthonormal columns
     for (int pass = 0; pass < 2; ++pass) {
       for (const auto& q : cols) {
         double dot = 0.0;
@@ -601,7 +706,6 @@ inline int orthonormalize_covariates(const Rcpp::NumericMatrix& cov_mat,
     #pragma omp parallel for reduction(+:rem2) num_threads(T)
 #endif
     for (int64_t j = 0; j < N; ++j) rem2 += v[j] * v[j];
-    // Prune collinear / near-constant columns cleanly
     if (rem2 > 1e-10) {
       double inv_r = 1.0 / std::sqrt(rem2);
 #ifdef _OPENMP
@@ -618,9 +722,21 @@ inline int orthonormalize_covariates(const Rcpp::NumericMatrix& cov_mat,
   #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int64_t j = 0; j < N; ++j) {
-    float* qrow = &Q_out[static_cast<size_t>(j) * r_eff];
-    for (int r = 0; r < r_eff; ++r) qrow[r] = static_cast<float>(cols[r][j]);
+    double* qrow = &Q_out[static_cast<size_t>(j) * r_eff];
+    for (int r = 0; r < r_eff; ++r) qrow[r] = cols[r][j];
   }
+  return r_eff;
+}
+
+// Legacy float overload delegating to exact double-precision MGS
+inline int orthonormalize_covariates(const Rcpp::NumericMatrix& cov_mat,
+                                     int64_t N,
+                                     int T,
+                                     std::vector<float>& Q_out) {
+  std::vector<double> Qd;
+  int r_eff = orthonormalize_covariates(cov_mat, N, T, Qd);
+  Q_out.resize(Qd.size());
+  for (size_t i = 0; i < Qd.size(); ++i) Q_out[i] = static_cast<float>(Qd[i]);
   return r_eff;
 }
 

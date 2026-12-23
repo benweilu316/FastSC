@@ -93,6 +93,9 @@ fastsc_read_10x <- function(path,
 #'   the assembled matrix and QC metadata directly into a `Seurat` object.
 #' @param threads Optional OpenMP thread count (defaults to `fastsc_threads("latency")`).
 #' @param progress Logical or `NULL` controlling live console progress output.
+#' @param allow_small_chunk Logical; if `TRUE`, allows `max_nnz_per_chunk` values
+#'   below `1e6` (useful for testing column-boundary chunking; defaults to
+#'   `getOption("fastsc.allow_small_chunk", FALSE)`).
 #' @return A list containing:
 #'   * `counts`: A unified `dgCMatrix` (or list of `dgCMatrix` chunks if total
 #'     non-zeros exceed `max_nnz_per_chunk`), or `seurat` when `return_seurat = TRUE`.
@@ -124,7 +127,8 @@ fastsc_read_10x_batch <- function(paths,
                                   strip_ensg_version = TRUE,
                                   return_seurat = FALSE,
                                   threads = NULL,
-                                  progress = NULL) {
+                                  progress = NULL,
+                                  allow_small_chunk = getOption("fastsc.allow_small_chunk", FALSE)) {
   gene_align <- match.arg(gene_align)
   join <- match.arg(join)
   t_all <- proc.time()[3]
@@ -140,7 +144,15 @@ fastsc_read_10x_batch <- function(paths,
       sample_ids <- make.unique(sub("\\.zip$", "", basename(paths), ignore.case = TRUE), sep = "_")
     }
   }
+  sample_ids <- as.character(sample_ids)
   if (length(sample_ids) != M) stop("sample_ids must have the same length as paths.")
+  if (anyNA(sample_ids) || any(!nzchar(sample_ids))) {
+    stop("sample_ids cannot contain NA or empty strings.")
+  }
+  if (anyDuplicated(sample_ids)) {
+    dups <- unique(sample_ids[duplicated(sample_ids)])
+    stop("Duplicate sample_ids detected: ", paste(dups, collapse = ", "))
+  }
 
   paths_exp <- path.expand(paths)
   missing_p <- !file.exists(paths_exp)
@@ -165,37 +177,55 @@ fastsc_read_10x_batch <- function(paths,
     if (any(is_e)) x[is_e] <- sub("\\.[0-9]+$", "", x[is_e])
     x
   }
-  is_ensg_vec <- function(x) {
-    if (length(x) == 0L) return(FALSE)
-    mean(grepl("^ENS[A-Z]*G[0-9]+", x)) > 0.5
+  is_ensg_id <- function(x) {
+    grepl("^ENS[A-Z]*G[0-9]+", x)
   }
 
-  # Optional user-supplied gene_map (data.frame or TSV file)
+  # Optional user-supplied gene_map (data.frame or TSV/CSV file)
   ext_ensg2sym <- NULL
   if (!is.null(gene_map)) {
-    gm_df <- if (is.character(gene_map) && length(gene_map) == 1L && file.exists(gene_map)) {
-      utils::read.delim(gene_map, stringsAsFactors = FALSE, check.names = FALSE)
+    gm_df <- if (is.character(gene_map) && length(gene_map) == 1L) {
+      if (!file.exists(gene_map)) stop("gene_map file not found: ", gene_map)
+      if (grepl("\\.csv(\\.gz)?$", gene_map, ignore.case = TRUE)) {
+        utils::read.csv(gene_map, stringsAsFactors = FALSE, check.names = FALSE)
+      } else {
+        df_try <- utils::read.delim(gene_map, stringsAsFactors = FALSE, check.names = FALSE)
+        if (ncol(df_try) < 2L) {
+          df_csv <- tryCatch(
+            utils::read.csv(gene_map, stringsAsFactors = FALSE, check.names = FALSE),
+            error = function(e) df_try
+          )
+          if (ncol(df_csv) >= 2L) df_csv else df_try
+        } else {
+          df_try
+        }
+      }
     } else if (is.data.frame(gene_map)) {
       gene_map
     } else {
-      stop("gene_map must be a data.frame or path to a TSV file.")
+      stop("gene_map must be a data.frame or path to a TSV/CSV file.")
+    }
+    if (ncol(gm_df) < 2L) {
+      stop("gene_map must have at least 2 columns (Ensembl ID and target symbol).")
     }
     cn <- colnames(gm_df)
     c_ensg <- intersect(c("ensg_id", "ensg", "ensembl_id", "gene_id", "id"), cn)
     c_sym  <- intersect(c("target_symbol", "sym_2020A", "canonical_symbol", "symbol", "gene_symbol"), cn)
     e_col <- if (length(c_ensg) > 0L) gm_df[[c_ensg[1L]]] else gm_df[[1L]]
-    s_col <- if (length(c_sym) > 0L) gm_df[[c_sym[1L]]] else gm_df[[min(2L, ncol(gm_df))]]
+    s_col <- if (length(c_sym) > 0L) gm_df[[c_sym[1L]]] else gm_df[[2L]]
     valid_m <- !is.na(e_col) & nzchar(e_col) & !is.na(s_col) & nzchar(s_col)
     e_chr <- as.character(e_col[valid_m])
     is_ev <- grepl("^ENS[A-Z]*G[0-9]+\\.[0-9]+$", e_chr)
     if (any(is_ev)) e_chr[is_ev] <- sub("\\.[0-9]+$", "", e_chr[is_ev])
     ext_ensg2sym <- stats::setNames(as.character(s_col[valid_m]), e_chr)
+    ext_ensg2sym <- ext_ensg2sym[!duplicated(names(ext_ensg2sym))]
   }
 
-  # Parse each sample's features & apply feature_type filter
+  # Parse each sample's features & apply feature_type filter (row-wise Ensembl detection!)
   s_ensg <- vector("list", M)
   s_sym  <- vector("list", M)
   s_keep <- vector("list", M)
+  s_is_ensg <- vector("list", M)
   s_has_ensg <- logical(M)
 
   for (m in seq_len(M)) {
@@ -208,13 +238,15 @@ fastsc_read_10x_batch <- function(paths,
     } else {
       typ_v %in% feature_type
     }
+    row_ensg <- is_ensg_id(id_v)
     s_ensg[[m]] <- id_v
     s_sym[[m]]  <- sym_v
     s_keep[[m]] <- keep_ft
-    s_has_ensg[m] <- is_ensg_vec(id_v[keep_ft])
+    s_is_ensg[[m]] <- row_ensg
+    s_has_ensg[m] <- any(row_ensg[keep_ft])
   }
 
-  # Build canonical ENSG -> Symbol dictionary in "auto" mode
+  # Build canonical ENSG -> Symbol dictionary in "auto" mode (row-wise Ensembl rows!)
   ensg2canon <- character(0)
   renamed_log <- data.frame(
     sample_id = character(0), ensg_id = character(0),
@@ -226,13 +258,12 @@ fastsc_read_10x_batch <- function(paths,
     if (!is.null(ext_ensg2sym)) {
       ensg2canon <- ext_ensg2sym
     } else if (any(s_has_ensg)) {
-      # Build canonical dictionary: honor canonical_sample if given, else majority symbol per ENSG
       if (!is.null(canonical_sample)) {
         cs_idx <- if (is.character(canonical_sample)) match(canonical_sample[1L], sample_ids) else as.integer(canonical_sample[1L])
         if (is.na(cs_idx) || cs_idx < 1L || cs_idx > M) stop("Invalid canonical_sample.")
         ord_m <- c(cs_idx, setdiff(which(s_has_ensg), cs_idx))
         for (m in ord_m) {
-          kk <- s_keep[[m]]
+          kk <- s_keep[[m]] & s_is_ensg[[m]]
           ee <- s_ensg[[m]][kk]
           ss <- s_sym[[m]][kk]
           new_k <- !(ee %in% names(ensg2canon)) & nzchar(ee) & nzchar(ss)
@@ -243,26 +274,42 @@ fastsc_read_10x_batch <- function(paths,
           }
         }
       } else {
-        # Majority vote per ENSG across all ENSG-annotated samples (fast vectorized tabulate)
-        all_e <- unlist(lapply(which(s_has_ensg), function(m) s_ensg[[m]][s_keep[[m]]]), use.names = FALSE)
-        all_s <- unlist(lapply(which(s_has_ensg), function(m) s_sym[[m]][s_keep[[m]]]), use.names = FALSE)
+        # Majority vote per ENSG across all Ensembl-annotated rows (supports mixed-feature samples!)
+        all_e <- unlist(lapply(which(s_has_ensg), function(m) s_ensg[[m]][s_keep[[m]] & s_is_ensg[[m]]]), use.names = FALSE)
+        all_s <- unlist(lapply(which(s_has_ensg), function(m) s_sym[[m]][s_keep[[m]] & s_is_ensg[[m]]]), use.names = FALSE)
         ok_p <- nzchar(all_e) & nzchar(all_s)
         all_e <- all_e[ok_p]; all_s <- all_s[ok_p]
-        pair_key <- paste0(all_e, "\t", all_s)
-        tb <- table(pair_key)
-        ord_tb <- order(as.integer(tb), decreasing = TRUE)
-        keys_sorted <- names(tb)[ord_tb]
-        sp_mat <- strsplit(keys_sorted, "\t", fixed = TRUE)
-        e_ord <- vapply(sp_mat, `[`, character(1L), 1L)
-        s_ord <- vapply(sp_mat, `[`, character(1L), 2L)
-        keep_first <- !duplicated(e_ord)
-        ensg2canon <- stats::setNames(s_ord[keep_first], e_ord[keep_first])
+        if (length(all_e) > 0L) {
+          pair_key <- paste0(all_e, "\t", all_s)
+          tb <- table(pair_key)
+          ord_tb <- order(as.integer(tb), decreasing = TRUE)
+          keys_sorted <- names(tb)[ord_tb]
+          sp_mat <- strsplit(keys_sorted, "\t", fixed = TRUE)
+          e_ord <- vapply(sp_mat, `[`, character(1L), 1L)
+          s_ord <- vapply(sp_mat, `[`, character(1L), 2L)
+          keep_first <- !duplicated(e_ord)
+          ensg2canon <- stats::setNames(s_ord[keep_first], e_ord[keep_first])
+        }
       }
     }
   }
 
-  # Resolve canonical gene name per source row for each sample (fast match() lookup!)
-  s_canon <- vector("list", M)
+  # Helper: make per-sample duplicate occurrences of identical stable keys distinguishable
+  # only when unique_features = TRUE (within-sample exact key repeats)
+  .disambiguate_same_sample_keys <- function(kvec) {
+    if (!anyDuplicated(kvec)) return(kvec)
+    occ <- stats::ave(seq_along(kvec), kvec, FUN = seq_along)
+    dup_i <- occ > 1L
+    if (any(dup_i)) kvec[dup_i] <- paste0(kvec[dup_i], "##", occ[dup_i])
+    kvec
+  }
+
+  # Resolve display symbol AND cross-sample stable alignment key per row!
+  # When unique_features = TRUE, align strictly by stable primary key FIRST across
+  # all samples, then run make.unique() ONCE on the merged global dictionary so
+  # identically named distinct Ensembl genes NEVER cross-swap across samples (P0-14)!
+  s_disp <- vector("list", M)
+  s_key  <- vector("list", M)
   renamed_chunks <- vector("list", M)
   canon_keys <- names(ensg2canon)
   canon_vals <- unname(ensg2canon)
@@ -270,45 +317,63 @@ fastsc_read_10x_batch <- function(paths,
   for (m in seq_len(M)) {
     kk <- s_keep[[m]]
     n_f <- length(kk)
-    cn_vec <- rep(NA_character_, n_f)
-    if (identical(gene_align, "ensg")) {
-      cn_vec[kk] <- s_ensg[[m]][kk]
-    } else if (identical(gene_align, "symbol")) {
-      cn_vec[kk] <- s_sym[[m]][kk]
-    } else {
-      # auto: ENSG-first -> Symbol fallback
-      if (s_has_ensg[m] && length(canon_keys) > 0L) {
-        ee <- s_ensg[[m]][kk]
-        ss <- s_sym[[m]][kk]
-        midx <- match(ee, canon_keys)
-        hit <- !is.na(midx)
+    disp_vec <- rep(NA_character_, n_f)
+    key_vec  <- rep(NA_character_, n_f)
+
+    if (any(kk)) {
+      ee <- s_ensg[[m]][kk]
+      ss <- s_sym[[m]][kk]
+      row_e <- s_is_ensg[[m]][kk]
+
+      if (identical(gene_align, "ensg")) {
+        disp_vec[kk] <- ee
+        key_vec[kk]  <- if (isTRUE(unique_features)) .disambiguate_same_sample_keys(ee) else ee
+      } else if (identical(gene_align, "symbol")) {
+        disp_vec[kk] <- ss
+        if (isTRUE(unique_features)) {
+          # Use stable (symbol, distinct_id) primary key when feature IDs distinguish duplicates
+          has_dist_id <- nzchar(ee) & (ee != ss)
+          raw_k <- ifelse(has_dist_id, paste0("SYM::", ss, "\x1f", ee), paste0("SYM::", ss))
+          key_vec[kk] <- .disambiguate_same_sample_keys(raw_k)
+        } else {
+          key_vec[kk] <- ss
+        }
+      } else {
+        # auto: row-wise ENSG-first -> Symbol fallback
         res_s <- ss
-        if (any(hit)) {
-          mapped <- canon_vals[midx[hit]]
-          ok_m <- nzchar(mapped)
-          hit_pos <- which(hit)[ok_m]
-          res_s[hit_pos] <- mapped[ok_m]
-          diff_sub <- which(mapped[ok_m] != ss[hit_pos])
-          if (length(diff_sub) > 0L) {
-            dp <- hit_pos[diff_sub]
-            renamed_chunks[[m]] <- data.frame(
-              sample_id        = rep(sample_ids[m], length(dp)),
-              ensg_id          = ee[dp],
-              original_symbol  = ss[dp],
-              canonical_symbol = res_s[dp],
-              stringsAsFactors = FALSE
-            )
+        if (any(row_e) && length(canon_keys) > 0L) {
+          midx <- match(ee[row_e], canon_keys)
+          hit_sub <- !is.na(midx)
+          if (any(hit_sub)) {
+            row_e_pos <- which(row_e)
+            mapped <- canon_vals[midx[hit_sub]]
+            ok_m <- nzchar(mapped)
+            hit_pos <- row_e_pos[hit_sub][ok_m]
+            res_s[hit_pos] <- mapped[ok_m]
+            diff_sub <- which(mapped[ok_m] != ss[hit_pos])
+            if (length(diff_sub) > 0L) {
+              dp <- hit_pos[diff_sub]
+              renamed_chunks[[m]] <- data.frame(
+                sample_id        = rep(sample_ids[m], length(dp)),
+                ensg_id          = ee[dp],
+                original_symbol  = ss[dp],
+                canonical_symbol = res_s[dp],
+                stringsAsFactors = FALSE
+              )
+            }
           }
         }
-        cn_vec[kk] <- res_s
-      } else {
-        cn_vec[kk] <- s_sym[[m]][kk]
+        disp_vec[kk] <- res_s
+        if (isTRUE(unique_features)) {
+          raw_k <- ifelse(row_e, paste0("ENSG::", ee), paste0("SYM::", res_s))
+          key_vec[kk] <- .disambiguate_same_sample_keys(raw_k)
+        } else {
+          key_vec[kk] <- res_s
+        }
       }
     }
-    if (isTRUE(unique_features) && any(kk)) {
-      cn_vec[kk] <- make.unique(cn_vec[kk])
-    }
-    s_canon[[m]] <- cn_vec
+    s_disp[[m]] <- disp_vec
+    s_key[[m]]  <- key_vec
   }
   non_empty_rn <- Filter(Negate(is.null), renamed_chunks)
   if (length(non_empty_rn) > 0L) {
@@ -316,36 +381,90 @@ fastsc_read_10x_batch <- function(paths,
     rownames(renamed_log) <- NULL
   }
 
-  # Determine unified target gene universe
+  # Determine unified target gene universe & 0-based integer row maps (-1 = drop)
+  row_map_list <- vector("list", M)
+  mapped_counts <- integer(M)
+
   if (!is.null(target_genes)) {
     univ <- unique(as.character(target_genes))
-  } else if (identical(join, "intersect")) {
-    univ <- unique(s_canon[[1L]][!is.na(s_canon[[1L]])])
-    if (M > 1L) {
-      for (m in 2:M) {
-        univ <- univ[univ %in% s_canon[[m]]]
+    if (isTRUE(unique_features)) {
+      # Build global key -> unique display name map once, then match against target_genes
+      all_k <- unlist(lapply(s_key,  function(x) x[!is.na(x)]), use.names = FALSE)
+      all_d <- unlist(lapply(s_disp, function(x) x[!is.na(x)]), use.names = FALSE)
+      uk_idx <- !duplicated(all_k)
+      g_keys <- all_k[uk_idx]
+      g_disp <- make.unique(all_d[uk_idx])
+      k2u <- match(g_disp, univ)
+      for (m in seq_len(M)) {
+        km <- match(s_key[[m]], g_keys)
+        idx1 <- ifelse(is.na(km), NA_integer_, k2u[km])
+        rm0 <- ifelse(is.na(idx1), -1L, as.integer(idx1 - 1L))
+        row_map_list[[m]] <- rm0
+        mapped_counts[m] <- length(unique(rm0[rm0 >= 0L]))
+      }
+    } else {
+      for (m in seq_len(M)) {
+        idx1 <- match(s_key[[m]], univ)
+        rm0 <- ifelse(is.na(idx1), -1L, as.integer(idx1 - 1L))
+        row_map_list[[m]] <- rm0
+        mapped_counts[m] <- length(unique(rm0[rm0 >= 0L]))
       }
     }
   } else {
-    univ <- unique(unlist(lapply(s_canon, function(x) x[!is.na(x)]), use.names = FALSE))
+    if (identical(join, "intersect")) {
+      univ_keys <- unique(s_key[[1L]][!is.na(s_key[[1L]])])
+      if (M > 1L) {
+        for (m in 2:M) {
+          univ_keys <- univ_keys[univ_keys %in% s_key[[m]]]
+        }
+      }
+    } else {
+      univ_keys <- unique(unlist(lapply(s_key, function(x) x[!is.na(x)]), use.names = FALSE))
+    }
+    if (length(univ_keys) == 0L) {
+      stop("Zero overlapping/target genes found across samples after alignment!")
+    }
+    if (isTRUE(unique_features)) {
+      all_k <- unlist(lapply(s_key,  function(x) x[!is.na(x)]), use.names = FALSE)
+      all_d <- unlist(lapply(s_disp, function(x) x[!is.na(x)]), use.names = FALSE)
+      first_pos <- match(univ_keys, all_k)
+      # Global single make.unique() across the merged dictionary -> zero cross-sample swaps!
+      univ <- make.unique(all_d[first_pos])
+    } else {
+      univ <- univ_keys
+    }
+    for (m in seq_len(M)) {
+      idx1 <- match(s_key[[m]], univ_keys)
+      rm0 <- ifelse(is.na(idx1), -1L, as.integer(idx1 - 1L))
+      row_map_list[[m]] <- rm0
+      mapped_counts[m] <- length(unique(rm0[rm0 >= 0L]))
+    }
   }
   if (length(univ) == 0L) {
     stop("Zero overlapping/target genes found across samples after alignment!")
   }
 
-  # Build 0-based integer row maps (-1 = drop)
-  row_map_list <- vector("list", M)
-  mapped_counts <- integer(M)
-  for (m in seq_len(M)) {
-    idx1 <- match(s_canon[[m]], univ)
-    rm0 <- ifelse(is.na(idx1), -1L, as.integer(idx1 - 1L))
-    row_map_list[[m]] <- rm0
-    mapped_counts[m] <- length(unique(rm0[rm0 >= 0L]))
-  }
-
+  # Compute QC feature masks using BOTH unified names AND original gene symbols so
+  # gene_align = "ensg" accurately flags MT/RP/HB genes instead of silently zeroing QC (P1-09)!
   mt_mask <- grepl(mt_pattern, univ)
   rb_mask <- grepl(rb_pattern, univ)
   hb_mask <- grepl(hb_pattern, univ)
+  if (identical(gene_align, "ensg")) {
+    for (m in seq_len(M)) {
+      rm0 <- row_map_list[[m]]
+      mapped_rows <- which(rm0 >= 0L)
+      if (length(mapped_rows) > 0L) {
+        g_idx <- rm0[mapped_rows] + 1L
+        orig_sym <- s_sym[[m]][mapped_rows]
+        mt_hit <- grepl(mt_pattern, orig_sym)
+        rb_hit <- grepl(rb_pattern, orig_sym)
+        hb_hit <- grepl(hb_pattern, orig_sym)
+        if (any(mt_hit)) mt_mask[g_idx[mt_hit]] <- TRUE
+        if (any(rb_hit)) rb_mask[g_idx[rb_hit]] <- TRUE
+        if (any(hb_hit)) hb_mask[g_idx[hb_hit]] <- TRUE
+      }
+    }
+  }
   t_align <- proc.time()[3] - t0
 
   # 3. Parallel C++17 matrix decompression, remapping, QC, and zero-copy CSC assembly
@@ -366,7 +485,8 @@ fastsc_read_10x_batch <- function(paths,
     hb_mask           = hb_mask,
     max_nnz_per_chunk = as.numeric(max_nnz_per_chunk),
     n_threads         = th,
-    show_progress     = .fastsc_use_progress(progress)
+    show_progress     = .fastsc_use_progress(progress),
+    allow_small_chunk = isTRUE(allow_small_chunk)
   )
   t_read <- proc.time()[3] - t0
 

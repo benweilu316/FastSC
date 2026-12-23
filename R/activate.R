@@ -1,5 +1,5 @@
 # ============================================================================
-# FastSC v3.2 — Full-Pipeline Transparent Drop-In Acceleration Layer (13 Families)
+# FastSC v3.3.1 — Full-Pipeline Transparent Drop-In Acceleration Layer (13 Families)
 # Usage:
 #   library(FastSC)
 #   fastsc_activate()   # Works whether called BEFORE or AFTER library(Seurat)!
@@ -15,6 +15,7 @@
 .fastsc_dropin_state$drop_env <- NULL
 .fastsc_dropin_state$hooks_registered <- FALSE
 .fastsc_dropin_state$last_knn <- NULL
+.fastsc_dropin_state$saved_threads <- NULL
 
 .fastsc_repin_dropin <- function(pkgname = NULL, pkgpath = NULL) {
   if (!isTRUE(.fastsc_dropin_state$repin_active) || is.null(.fastsc_dropin_state$drop_env)) {
@@ -33,72 +34,46 @@
   invisible(NULL)
 }
 
-# Check whether an assay uses standard LogNormalize(scale.factor = 10000) semantics
-# so SCT / integrated / custom-normalized assays safely fall back to native Seurat.
-.fastsc_is_std_lognorm_assay <- function(object, assay_name) {
-  if (is.null(assay_name) || !nzchar(assay_name)) return(FALSE)
+# Strictly verify whether an assay's `data` layer is provably standard LogNormalize
+# (scale.factor = 10000 by default). When NormalizeData command history is absent,
+# returns FALSE so custom/unnormalized data layers safely fall back to native Seurat!
+.fastsc_is_std_lognorm_assay <- function(object, assay_name, allow_custom_sf = FALSE) {
+  if (is.null(assay_name) || !is.character(assay_name) || length(assay_name) != 1L || !nzchar(assay_name)) {
+    return(FALSE)
+  }
   if (assay_name %in% c("SCT", "integrated")) return(FALSE)
+  avail <- tryCatch(SeuratObject::Assays(object), error = function(e) character(0))
+  if (!(assay_name %in% avail)) return(FALSE)
+
   cmds <- tryCatch(object@commands, error = function(e) list())
   norm_key <- paste0("NormalizeData.", assay_name)
-  if (norm_key %in% names(cmds)) {
-    np <- tryCatch(cmds[[norm_key]]@params, error = function(e) list())
-    if (!is.null(np$normalization.method) && !identical(np$normalization.method, "LogNormalize")) {
-      return(FALSE)
-    }
-    if (!is.null(np$scale.factor) && abs(as.numeric(np$scale.factor) - 10000) > 1e-6) {
-      return(FALSE)
-    }
+  if (!(norm_key %in% names(cmds))) {
+    # Without NormalizeData history we cannot prove `data` matches LogNormalize(counts)
+    return(FALSE)
+  }
+
+  np <- tryCatch(cmds[[norm_key]]@params, error = function(e) list())
+  if (!is.null(np$normalization.method) && !identical(np$normalization.method, "LogNormalize")) {
+    return(FALSE)
+  }
+  if (!isTRUE(allow_custom_sf) && !is.null(np$scale.factor)) {
+    sf <- suppressWarnings(as.numeric(np$scale.factor)[1L])
+    if (!is.finite(sf) || abs(sf - 10000) > 1e-6) return(FALSE)
   }
   TRUE
 }
 
-# Fast deterministic fingerprint of an embedding matrix for zero-redundant KNN reuse
+# Full-matrix deterministic content fingerprint (P0-22 fix):
+# Hashes EVERY element + EVERY rowname via OpenMP C++ so any single-cell mutation
+# anywhere in the matrix immediately invalidates cached KNN results!
 .fastsc_mat_fingerprint <- function(mat) {
+  if (!is.matrix(mat)) mat <- as.matrix(mat)
   nr <- nrow(mat); nc <- ncol(mat)
   if (nr == 0L || nc == 0L) return("")
-  r_idx <- unique(pmax(1L, pmin(nr, as.integer(round(seq(1, nr, length.out = min(nr, 17L)))))))
-  c_idx <- unique(pmax(1L, pmin(nc, as.integer(round(seq(1, nc, length.out = min(nc, 9L)))))))
-  sub_v <- as.numeric(mat[r_idx, c_idx, drop = FALSE])
-  rn <- rownames(mat)
-  rn_tag <- if (!is.null(rn) && nr >= 2L) paste0(rn[1L], "|", rn[nr]) else ""
-  paste0(nr, "x", nc, "|", rn_tag, "|",
-         sprintf("%.8g", sum(sub_v, na.rm = TRUE)), "|",
-         sprintf("%.8g", sum(sub_v * seq_along(sub_v), na.rm = TRUE)))
-}
-
-# Graph-based singleton merging matching Seurat::GroupSingletons semantics
-.fastsc_group_singletons_graph <- function(cl, from, to, wt, n_cells) {
-  cl <- as.integer(cl)
-  tb <- base::table(cl)
-  tb_names <- as.integer(names(tb))
-  tb_cnts  <- as.integer(tb)
-  singles <- tb_names[tb_cnts == 1L]
-  if (length(singles) > 0L && length(singles) < length(tb_names) && length(from) > 0L) {
-    single_cells <- which(cl %in% singles)
-    is_s_cell <- logical(n_cells)
-    is_s_cell[single_cells] <- TRUE
-    # Build lightweight adjacency only for singleton cells
-    hit_f <- is_s_cell[from]
-    hit_t <- is_s_cell[to]
-    for (cell_i in single_cells) {
-      e1 <- which(hit_f & from == cell_i)
-      e2 <- which(hit_t & to == cell_i)
-      nbs <- c(to[e1], from[e2])
-      wts <- c(wt[e1], wt[e2])
-      if (length(nbs) == 0L) next
-      nb_cl <- cl[nbs]
-      valid <- !(nb_cl %in% singles)
-      if (!any(valid)) next
-      agg <- tapply(wts[valid], nb_cl[valid], sum)
-      best_cl <- as.integer(names(agg)[which.max(as.numeric(agg))])
-      cl[cell_i] <- best_cl
-    }
-    tb <- base::table(cl)
-    tb_names <- as.integer(names(tb))
-    tb_cnts  <- as.integer(tb)
-  }
-  ord_cl <- tb_names[base::order(tb_cnts, decreasing = TRUE)]
-  base::match(cl, ord_cl) - 1L
+  if (storage.mode(mat) != "double") storage.mode(mat) <- "double"
+  rn <- base::rownames(mat)
+  if (is.null(rn)) rn <- character(0)
+  fast_mat_fingerprint_cpp(mat, rn, n_threads = min(8L, fastsc_threads(track = "latency", n_cells = nr)))
 }
 
 #' Activate Full-Pipeline Transparent Drop-In Acceleration for Seurat, Harmony & UCell
@@ -114,25 +89,18 @@
 #'   clean R session can `base::readRDS()` it; pass `compress = "fastsc"` or set
 #'   `options(fastsc.saveRDS_format = "fastsc")` for 40-core zero-copy FSCR v2),
 #'   `Read10X()` (C++17 `libdeflate`/zlib reader with `.zip` support).
-#' * **Dimensionality Reduction & Integration**: `RunPCA()` (zero-dense SVD +
-#'   FWL regression), `RunHarmony()` (24-core native FastHarmony2).
+#' * **Dimensionality Reduction & Integration**: `RunPCA()` (zero-dense SVD),
+#'   `RunHarmony()` (native OpenMP FastHarmony2).
 #' * **Graph, Clustering & UMAP**: `FindNeighbors()` (40-core HNSW + Jaccard SNN
-#'   with zero-redundant KNN caching), `FindClusters()` (native C++17 OpenMP CSR
-#'   Louvain + parallel C-igraph Leiden), `RunUMAP()` (40-core HNSW + parallel `uwot` SGD).
+#'   with verified full-matrix KNN caching), `FindClusters()` (native C++17 OpenMP
+#'   shared-CSR Louvain + fork-safe C-igraph Leiden with C++ exact GroupSingletons),
+#'   `RunUMAP()` (40-core HNSW + parallel `uwot` SGD).
 #' * **DE, Scoring & Pseudobulk**: `FindMarkers()`, `FindAllMarkers()`,
 #'   `AddModuleScore()`, `AddModuleScore_UCell()`, `ScoreSignatures_UCell()`,
 #'   and `AggregateExpression()`.
 #'
-#' Order-independent: `fastsc_activate()` registers lightweight package attach
-#' hooks for `SeuratObject`, `Seurat`, `harmony`, and `UCell`, so it stays active
-#' at `pos = 2` whether called **before** or **after** `library(Seurat)`
-#' (including inside `~/.Rprofile` for automatic session-wide deployment).
-#'
-#' Any unsupported arguments (e.g., `test.use = "MAST"`, `latent.vars`,
-#' `compress = "gzip"`, multi-modal CITE-seq `Read10X`, `approx = FALSE`,
-#' `densmap = TRUE`, `return.model = TRUE`, or `algorithm = 3` SLM) transparently
-#' fall back to the original package function without error. Call
-#' [fastsc_deactivate()] at any time to restore default behavior.
+#' Saves pre-existing BLAS/OpenMP/RcppParallel thread settings on activation and
+#' restores them completely on [fastsc_deactivate()].
 #'
 #' @param targets Character vector of functions/families to accelerate. Defaults
 #'   to all 13 verified drop-in families:
@@ -166,6 +134,11 @@ fastsc_activate <- function(targets = c("Read10X",
   )
   targets <- match.arg(targets, choices = valid_targets, several.ok = TRUE)
 
+  # Snapshot pre-activation thread state once so fastsc_deactivate() restores it cleanly (P1-02)
+  if (is.null(.fastsc_dropin_state$saved_threads)) {
+    .fastsc_dropin_state$saved_threads <- .fastsc_snapshot_thread_state()
+  }
+
   fastsc_set_threads(threads = threads, blas_threads = 1L)
 
   # Clean any previous drop-in attachment so re-activation stays idempotent
@@ -186,6 +159,7 @@ fastsc_activate <- function(targets = c("Read10X",
                                  unique.features = TRUE,
                                  strip.suffix = FALSE) {
       can_fast <- is.character(data.dir) && length(data.dir) == 1L &&
+        is.null(names(data.dir)) &&
         file.exists(data.dir) &&
         identical(as.integer(cell.column), 1L) &&
         !isTRUE(strip.suffix) &&
@@ -197,7 +171,6 @@ fastsc_activate <- function(targets = c("Read10X",
         fast_ok <- tryCatch({
           hdr <- fast_read_10x_headers_cpp(p_exp, is_zip, n_threads = 1L)[[1L]]
           ut <- unique(hdr$type[nzchar(hdr$type)])
-          # Only intercept single-modality matrices (multi-modal CITE-seq returns a named list!)
           length(ut) <= 1L && length(hdr$symbol) > 0L
         }, error = function(e) FALSE)
 
@@ -226,7 +199,7 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   # ==========================================================================
-  # 2. Drop-in RunPCA (Zero-Dense LogNorm + Z-Score + FWL Regression + SVD)
+  # 2. Drop-in RunPCA (Zero-Dense LogNorm + Z-Score + SVD; safe native fallback)
   # ==========================================================================
   if ("RunPCA" %in% targets) {
     drop_env$RunPCA <- function(object,
@@ -253,37 +226,38 @@ fastsc_activate <- function(targets = c("Read10X",
 
       if (can_fast) {
         use_assay <- if (is.null(assay)) SeuratObject::DefaultAssay(object) else assay
-        # Never bypass SCT or integrated assays where scale.data is non-LogNormalize
-        if (!(use_assay %in% c("SCT", "integrated"))) {
+        # Strictly require verified LogNormalize command history (never guess on custom data/scale.data)
+        if (.fastsc_is_std_lognorm_assay(object, use_assay, allow_custom_sf = TRUE)) {
           norm_cmd  <- object@commands[[paste0("NormalizeData.", use_assay)]]
           scale_cmd <- object@commands[[paste0("ScaleData.", use_assay)]]
-
-          norm_ok <- is.null(norm_cmd) ||
-            is.null(norm_cmd@params$normalization.method) ||
-            identical(norm_cmd@params$normalization.method, "LogNormalize")
 
           scale_ok <- is.null(scale_cmd) || (
             is.null(scale_cmd@params$split.by) &&
               !identical(scale_cmd@params$do.scale, FALSE) &&
               !identical(scale_cmd@params$do.center, FALSE) &&
+              !isTRUE(scale_cmd@params$use.umi) &&
               (is.null(scale_cmd@params$model.use) || identical(scale_cmd@params$model.use, "linear"))
           )
 
-          # Guard against custom manually-populated scale.data without NormalizeData
-          custom_scaled <- FALSE
-          if (is.null(norm_cmd) && is.null(scale_cmd)) {
-            custom_scaled <- tryCatch({
-              ass_obj <- object[[use_assay]]
-              if (base::inherits(ass_obj, "Assay5")) {
-                "scale.data" %in% SeuratObject::Layers(ass_obj)
-              } else {
-                nrow(SeuratObject::GetAssayData(ass_obj, slot = "scale.data")) > 0L
-              }
-            }, error = function(e) TRUE)
+          clip_val <- if (!is.null(scale_cmd) && !is.null(scale_cmd@params$scale.max)) {
+            as.numeric(scale_cmd@params$scale.max)[1L]
+          } else {
+            10.0
           }
+          vtr <- if (!is.null(scale_cmd)) scale_cmd@params$vars.to.regress else NULL
 
-          if (norm_ok && scale_ok && !custom_scaled) {
-            fast_res <- tryCatch({
+          # P0-19 FWL clip-order guard:
+          # Seurat::ScaleData(vars.to.regress=...) regresses FIRST, then scales & clips at scale.max.
+          # Zero-dense FWL scales & clips BEFORE orthogonal projection, which is non-commutative
+          # whenever scale.max is finite! Therefore fall back to native Seurat::RunPCA whenever
+          # ScaleData used vars.to.regress with finite scale.max (explicit fastsc_norm_hvg_pca
+          # retains the fast double-precision FWL engine).
+          vtr_clip_safe <- is.null(vtr) || length(vtr) == 0L || !is.finite(clip_val)
+
+          if (scale_ok && vtr_clip_safe) {
+            # Encapsulate fast path in a local function so internal return(NULL) NEVER
+            # exits RunPCA() directly and always falls through to Seurat::RunPCA!
+            run_fast_pca <- function() {
               cl <- fastsc_get_counts_list(object, assay = use_assay)
               genes <- attr(cl, "genes")
               cells <- attr(cl, "cells")
@@ -295,21 +269,35 @@ fastsc_activate <- function(targets = c("Read10X",
               }
               if (length(feat_use) < 2L || N < 10L) return(NULL)
 
+              # If ScaleData ran, verify scale.data still exists and covers requested features
+              if (!is.null(scale_cmd)) {
+                sd_feats <- tryCatch({
+                  ass_obj <- object[[use_assay]]
+                  if (base::inherits(ass_obj, "Assay5")) {
+                    if ("scale.data" %in% SeuratObject::Layers(ass_obj)) {
+                      SeuratObject::Features(ass_obj, layer = "scale.data")
+                    } else NULL
+                  } else {
+                    base::rownames(SeuratObject::GetAssayData(ass_obj, slot = "scale.data"))
+                  }
+                }, error = function(e) NULL)
+                if (!is.null(sd_feats) && length(sd_feats) > 0L) {
+                  feat_use <- base::intersect(feat_use, sd_feats)
+                  if (length(feat_use) < 2L) return(NULL)
+                }
+              }
+
               sf <- if (!is.null(norm_cmd) && !is.null(norm_cmd@params$scale.factor)) {
                 as.numeric(norm_cmd@params$scale.factor)[1L]
               } else {
                 10000.0
               }
-              clip_val <- if (!is.null(scale_cmd) && !is.null(scale_cmd@params$scale.max)) {
-                as.numeric(scale_cmd@params$scale.max)[1L]
-              } else {
-                10.0
-              }
-              vtr <- if (!is.null(scale_cmd)) scale_cmd@params$vars.to.regress else NULL
+              if (!is.finite(sf) || sf <= 0) return(NULL)
+              eff_clip <- if (is.finite(clip_val) && clip_val > 0) clip_val else 1e9
 
-              # Prepare optional FWL zero-dense covariate matrix
               cov_mat <- matrix(numeric(0), nrow = 0L, ncol = 0L)
-              if (!is.null(vtr) && length(vtr) > 0L && is.character(vtr)) {
+              if (!is.null(vtr) && length(vtr) > 0L) {
+                if (!is.character(vtr)) return(NULL)
                 md <- .fastsc_get_metadata(object, cells = cells)
                 if (is.null(md) || !all(vtr %in% colnames(md))) return(NULL)
                 df_cov <- md[, vtr, drop = FALSE]
@@ -317,6 +305,7 @@ fastsc_activate <- function(targets = c("Read10X",
                 mm <- stats::model.matrix(~ . - 1, data = mf)
                 if (nrow(mm) != N) return(NULL)
                 cov_mat <- matrix(as.numeric(mm), nrow = N, ncol = ncol(mm))
+                if (any(!is.finite(cov_mat))) return(NULL)
               }
 
               th_lat <- fastsc_threads(track = "latency", n_cells = N)
@@ -330,7 +319,6 @@ fastsc_activate <- function(targets = c("Read10X",
               npcs_use <- min(as.integer(npcs), length(hvg_idx) - 1L, N - 1L)
               if (npcs_use < 1L) return(NULL)
 
-              try(RhpcBLASctl::blas_set_num_threads(1L), silent = TRUE)
               pca_res <- fast_zero_dense_pca_cpp(
                 counts_list         = cl,
                 hvg_idx1            = as.integer(hvg_idx),
@@ -342,7 +330,7 @@ fastsc_activate <- function(targets = c("Read10X",
                 cov_mat             = cov_mat,
                 scale_after_regress = TRUE,
                 scale_factor        = sf,
-                clip_val            = clip_val,
+                clip_val            = eff_clip,
                 npcs                = npcs_use,
                 oversample          = 30L,
                 q_iter              = 5L,
@@ -365,8 +353,9 @@ fastsc_activate <- function(targets = c("Read10X",
               )
               object[[reduction.name]] <- dr
               object
-            }, error = function(e) NULL)
+            }
 
+            fast_res <- tryCatch(run_fast_pca(), error = function(e) NULL)
             if (!is.null(fast_res)) return(fast_res)
           }
         }
@@ -388,10 +377,10 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   # ==========================================================================
-  # 3. Drop-in RunHarmony (Seurat object AND matrix interface; v0.1/v1/v2!)
+  # 3. Drop-in RunHarmony (Seurat object AND matrix interface; vector lambda!)
   # ==========================================================================
   if ("RunHarmony" %in% targets) {
-    drop_env$RunHarmony <- function(object,
+    drop_env$RunHarmony <- function(object = NULL,
                                     group.by.vars = NULL,
                                     reduction.use = "pca",
                                     reduction = NULL,
@@ -411,65 +400,116 @@ fastsc_activate <- function(targets = c("Read10X",
                                     data_mat = NULL,
                                     verbose = TRUE,
                                     ...) {
+      extra_args <- list(...)
       use_red <- if (!is.null(reduction)) reduction else reduction.use
       use_iter <- if (!is.null(max.iter.harmony)) as.integer(max.iter.harmony) else as.integer(max_iter)
 
-      # Case A: Seurat object
-      if (base::inherits(object, "Seurat")) {
+      # Strict contract check: unsupported options fall back cleanly to harmony::RunHarmony
+      opts_ok <- !isTRUE(plot_convergence) &&
+        !identical(project.dim, FALSE) &&
+        length(extra_args) == 0L
+
+      is_seurat_call <- !is.null(object) && base::inherits(object, "Seurat")
+
+      if (opts_ok && is_seurat_call) {
         bvars <- if (!is.null(group.by.vars)) group.by.vars else vars_use
         if (is.null(bvars)) stop("Please specify group.by.vars for RunHarmony(seurat_obj, ...).")
-        emb_in <- SeuratObject::Embeddings(object, reduction = use_red)
-        if (!is.null(dims.use)) emb_in <- emb_in[, dims.use, drop = FALSE]
-        lam_arg <- if (is.null(lambda)) -1.0 else as.numeric(lambda[1L])
-        h_mat <- fastsc_harmony(
-          data_mat         = emb_in,
-          meta_data        = object@meta.data,
-          vars_use         = bvars,
-          nclust           = nclust,
-          theta            = theta,
-          sigma            = sigma,
-          lambda           = lam_arg,
-          max_iter_harmony = use_iter
-        )
-        base::rownames(h_mat) <- base::rownames(emb_in)
-        base::colnames(h_mat) <- paste0(reduction.save, "_", seq_len(ncol(h_mat)))
-        use_assay <- if (!is.null(assay.use)) assay.use else SeuratObject::DefaultAssay(object)
-        object[[reduction.save]] <- SeuratObject::CreateDimReducObject(
-          embeddings = h_mat,
-          key        = paste0(reduction.save, "_"),
-          assay      = use_assay
-        )
-        return(object)
+        lam_ok <- is.null(lambda) || (is.numeric(lambda) && all(is.finite(lambda)) &&
+                                      (length(lambda) == 1L || length(lambda) == length(bvars)))
+        if (lam_ok) {
+          emb_in <- SeuratObject::Embeddings(object, reduction = use_red)
+          if (!is.null(dims.use)) emb_in <- emb_in[, dims.use, drop = FALSE]
+          lam_arg <- if (is.null(lambda)) -1.0 else as.numeric(lambda)
+          h_mat <- fastsc_harmony(
+            data_mat         = emb_in,
+            meta_data        = object@meta.data,
+            vars_use         = bvars,
+            nclust           = nclust,
+            theta            = theta,
+            sigma            = sigma,
+            lambda           = lam_arg,
+            max_iter_harmony = use_iter
+          )
+          base::rownames(h_mat) <- base::rownames(emb_in)
+          base::colnames(h_mat) <- paste0(reduction.save, "_", seq_len(ncol(h_mat)))
+          use_assay <- if (!is.null(assay.use)) assay.use else SeuratObject::DefaultAssay(object)
+          object[[reduction.save]] <- SeuratObject::CreateDimReducObject(
+            embeddings = h_mat,
+            key        = paste0(reduction.save, "_"),
+            assay      = use_assay
+          )
+          return(object)
+        }
       }
 
-      # Case B: Matrix interface RunHarmony(data_mat, meta_data, vars_use, ...)
+      # Case B: Matrix interface — supports both RunHarmony(data_mat = M, meta_data = df, vars_use = v)
+      # AND positional RunHarmony(M, df, v) without crashing when `object` is omitted!
       mat_in <- if (!is.null(data_mat)) data_mat else object
       md_in  <- if (!is.null(meta_data)) meta_data else group.by.vars
-      vu_in  <- if (!is.null(vars_use)) vars_use else use_red
-      if (is.matrix(mat_in) && is.data.frame(md_in) && is.character(vu_in)) {
-        lam_arg <- if (is.null(lambda)) -1.0 else as.numeric(lambda[1L])
-        return(fastsc_harmony(
-          data_mat         = mat_in,
-          meta_data        = md_in,
-          vars_use         = vu_in,
-          nclust           = nclust,
-          theta            = theta,
-          sigma            = sigma,
-          lambda           = lam_arg,
-          max_iter_harmony = use_iter
-        ))
+      vu_in  <- if (!is.null(vars_use)) vars_use else if (is.null(data_mat) && !is.null(object) && !is_seurat_call) use_red else NULL
+
+      if (opts_ok && !is_seurat_call && !is.null(mat_in) && is.matrix(mat_in) &&
+          !is.null(md_in) && (is.data.frame(md_in) || (is.atomic(md_in) && is.null(vu_in)))) {
+        bvars_m <- if (!is.null(vu_in)) vu_in else if (is.data.frame(md_in)) base::colnames(md_in) else "batch"
+        lam_ok <- is.null(lambda) || (is.numeric(lambda) && all(is.finite(lambda)) &&
+                                      (length(lambda) == 1L || length(lambda) == length(bvars_m)))
+        if (lam_ok && (is.null(vu_in) || is.character(vu_in))) {
+          lam_arg <- if (is.null(lambda)) -1.0 else as.numeric(lambda)
+          return(fastsc_harmony(
+            data_mat         = mat_in,
+            meta_data        = md_in,
+            vars_use         = vu_in,
+            nclust           = nclust,
+            theta            = theta,
+            sigma            = sigma,
+            lambda           = lam_arg,
+            max_iter_harmony = use_iter
+          ))
+        }
       }
 
       if (!requireNamespace("harmony", quietly = TRUE)) {
         stop("Package 'harmony' is required for fallback RunHarmony() signature.")
       }
-      harmony::RunHarmony(object, group.by.vars = group.by.vars, ...)
+      if (is_seurat_call) {
+        fb_args <- list(
+          object           = object,
+          group.by.vars    = if (!is.null(group.by.vars)) group.by.vars else vars_use,
+          reduction.use    = use_red,
+          dims.use         = dims.use,
+          theta            = theta,
+          lambda           = lambda,
+          sigma            = sigma,
+          nclust           = nclust,
+          max_iter         = use_iter,
+          reduction.save   = reduction.save,
+          assay.use        = assay.use,
+          plot_convergence = plot_convergence,
+          project.dim      = project.dim,
+          verbose          = verbose
+        )
+        do.call(harmony::RunHarmony, c(fb_args, extra_args))
+      } else {
+        fb_args <- list(
+          data_mat         = mat_in,
+          meta_data        = md_in,
+          vars_use         = vu_in,
+          theta            = theta,
+          lambda           = lambda,
+          sigma            = sigma,
+          nclust           = nclust,
+          max_iter         = use_iter,
+          plot_convergence = plot_convergence,
+          verbose          = verbose
+        )
+        do.call(harmony::RunHarmony, c(fb_args, extra_args))
+      }
     }
     activated <- c(activated, "RunHarmony")
   }
 
   # ==========================================================================
-  # 4. Drop-in FindNeighbors (40-Core HNSW-KNN + Exact Jaccard SNN + Cache!)
+  # 4. Drop-in FindNeighbors (40-Core HNSW-KNN + Exact Jaccard SNN + Verified Cache!)
   # ==========================================================================
   if ("FindNeighbors" %in% targets) {
     drop_env$FindNeighbors <- function(object,
@@ -500,6 +540,7 @@ fastsc_activate <- function(targets = c("Read10X",
         !isTRUE(l2.norm) &&
         !isTRUE(do.plot) &&
         !isTRUE(cache.index) &&
+        identical(as.numeric(nn.eps), 0) &&
         (nn.method %in% c("annoy", "hnsw")) &&
         (annoy.metric %in% c("euclidean", "cosine")) &&
         length(extra_args) == 0L
@@ -569,7 +610,7 @@ fastsc_activate <- function(targets = c("Read10X",
               object[[snn_name]] <- snn_g
             }
 
-            # Cache KNN for zero-redundant reuse by subsequent RunUMAP()!
+            # Cache KNN with full-matrix deterministic fingerprint (P0-22)
             .fastsc_dropin_state$last_knn <- list(
               idx     = knn$idx,
               dist    = knn$dist,
@@ -600,7 +641,8 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   # ==========================================================================
-  # 5. Drop-in FindClusters (Parallel C-igraph Louvain / Leiden, 0 Python!)
+  # 5. Drop-in FindClusters (Shared-CSR Louvain & Fork-Safe C-igraph Leiden +
+  #    C++ Exact Seurat GroupSingletons)
   # ==========================================================================
   if ("FindClusters" %in% targets) {
     drop_env$FindClusters <- function(object,
@@ -626,12 +668,18 @@ fastsc_activate <- function(targets = c("Read10X",
       alg_is_louvain <- identical(algorithm, 1) || identical(algorithm, 1L) || identical(algorithm, "louvain")
       alg_is_leiden  <- identical(algorithm, 4) || identical(algorithm, 4L) || identical(algorithm, "leiden")
 
+      method_ok <- is.null(method) || (is.character(method) && length(method) == 1L && (method %in% c("matrix", "igraph")))
+      leiden_method_ok <- !alg_is_leiden || missing(leiden_method) ||
+        (is.character(leiden_method) && length(leiden_method) == 1L && identical(leiden_method, "igraph"))
+
       can_fast <- base::inherits(object, "Seurat") &&
         identical(as.numeric(modularity.fxn), 1) &&
         is.null(initial.membership) &&
         is.null(node.sizes) &&
         is.null(temp.file.location) &&
         is.null(edge.file.name) &&
+        method_ok &&
+        leiden_method_ok &&
         (alg_is_louvain || alg_is_leiden) &&
         length(extra_args) == 0L
 
@@ -648,12 +696,11 @@ fastsc_activate <- function(targets = c("Read10X",
           cells <- colnames(g_mat)
           th <- fastsc_threads(track = "latency", n_cells = n_cells)
           res_vec <- as.numeric(resolution)
-          n_it <- max(2L, as.integer(n.iter))
+          n_it <- max(1L, as.integer(n.iter))
 
           if (alg_is_louvain) {
-            # Native C++17 OpenMP CSR Louvain directly on dgCMatrix (zero R edge/igraph build!)
-            n_st <- max(1L, min(as.integer(n.start), max(2L, as.integer(floor(th / max(1L, length(res_vec)))))))
-            n_st <- min(n_st, 10L)
+            # Respect user-requested n.start exactly (never silently truncate by thread count!)
+            n_st <- max(1L, as.integer(n.start))
             lv_res <- fast_louvain_cpp(
               snn_mat          = g_mat,
               resolutions      = res_vec,
@@ -667,7 +714,7 @@ fastsc_activate <- function(targets = c("Read10X",
               factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
             })
           } else {
-            # Vectorized upper-triangle edge extraction directly from CSC slots for C-igraph Leiden
+            # Vectorized edge extraction for fork-safe C-igraph Leiden + C++ GroupSingletons
             col_counts <- diff(g_mat@p)
             jj <- rep.int(seq_len(n_cells), col_counts)
             ii <- g_mat@i + 1L
@@ -687,11 +734,8 @@ fastsc_activate <- function(targets = c("Read10X",
             }
             if (length(e_wt) > 0L) igraph::E(g)$weight <- e_wt
 
-            res_cores <- if (.Platform$OS.type == "unix" && length(res_vec) > 1L) {
-              min(length(res_vec), max(1L, as.integer(floor(th / 4))))
-            } else {
-              1L
-            }
+            # P1-25 fix: sequential fork-free execution avoids OpenMP + fork() deadlocks;
+            # C++ fast_group_singletons_cpp replaces O(S*E) R scanning with O(N+nnz) exact Seurat semantics
             cl_fun <- function(r) {
               set.seed(as.integer(random.seed))
               raw_cl <- as.integer(igraph::membership(
@@ -700,7 +744,12 @@ fastsc_activate <- function(targets = c("Read10X",
                                        resolution = r, n_iterations = n_it)
               )) - 1L
               if (isTRUE(group.singletons)) {
-                raw_cl <- .fastsc_group_singletons_graph(raw_cl, e_from, e_to, e_wt, n_cells)
+                raw_cl <- fast_group_singletons_cpp(
+                  snn_mat  = g_mat,
+                  clusters = as.integer(raw_cl),
+                  seed     = as.integer(random.seed),
+                  relabel  = TRUE
+                )
               } else {
                 tb <- base::table(raw_cl)
                 ord_cl <- as.integer(names(tb))[base::order(as.integer(tb), decreasing = TRUE)]
@@ -708,11 +757,7 @@ fastsc_activate <- function(targets = c("Read10X",
               }
               factor(raw_cl, levels = as.character(sort(unique(raw_cl))))
             }
-            cl_list <- if (res_cores > 1L) {
-              parallel::mclapply(res_vec, cl_fun, mc.cores = res_cores)
-            } else {
-              lapply(res_vec, cl_fun)
-            }
+            cl_list <- lapply(res_vec, cl_fun)
           }
 
           default_names <- paste0(use_graph, "_res.", resolution)
@@ -754,7 +799,7 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   # ==========================================================================
-  # 6. Drop-in RunUMAP (40-Core HNSW-KNN + Parallel uwot SGD + Zero-Redundant!)
+  # 6. Drop-in RunUMAP (40-Core HNSW-KNN + Parallel uwot SGD + Verified Cache!)
   # ==========================================================================
   if ("RunUMAP" %in% targets) {
     drop_env$RunUMAP <- function(object,
@@ -1066,16 +1111,23 @@ fastsc_activate <- function(targets = c("Read10X",
 
       if (can_fast) {
         use_assay <- if (is.null(assay)) SeuratObject::DefaultAssay(object) else assay
-        has_counts <- .fastsc_is_std_lognorm_assay(object, use_assay) && tryCatch({
-          cl <- fastsc_get_counts_list(object, assay = use_assay)
-          length(cl) >= 1L
-        }, error = function(e) FALSE)
+        cl_check <- if (.fastsc_is_std_lognorm_assay(object, use_assay)) {
+          tryCatch(fastsc_get_counts_list(object, assay = use_assay), error = function(e) NULL)
+        } else {
+          NULL
+        }
 
-        if (has_counts) {
-          id_raw <- SeuratObject::Idents(object)
-          tb_id <- base::table(id_raw)
+        if (!is.null(cl_check) && length(cl_check) >= 1L) {
+          cells <- attr(cl_check, "cells")
+          id_raw <- SeuratObject::Idents(object)[cells]
+          id_non_na <- id_raw[!is.na(id_raw)]
+          tb_id <- base::table(id_non_na)
+          n_valid_tot <- sum(as.integer(tb_id))
           mcg <- max(1L, as.integer(min.cells.group))
-          valid_grps <- names(tb_id)[as.integer(tb_id) >= mcg]
+          # P1-26 fix: verify BOTH group size AND rest-of-cells size >= min.cells.group
+          cnts <- as.integer(tb_id)
+          valid_mask <- (cnts >= mcg) & ((n_valid_tot - cnts) >= mcg)
+          valid_grps <- names(tb_id)[valid_mask]
           if (length(tb_id) < 2L || length(valid_grps) < 1L) {
             return(data.frame(
               p_val = numeric(0), avg_log2FC = numeric(0), pct.1 = numeric(0),
@@ -1097,9 +1149,9 @@ fastsc_activate <- function(targets = c("Read10X",
             min.cells.gene  = mc_gene,
             extra_cols      = FALSE
           )
-          small_grps <- names(tb_id)[as.integer(tb_id) < mcg]
-          if (length(small_grps) > 0L && nrow(res) > 0L) {
-            res <- res[!(as.character(res$cluster) %in% small_grps), , drop = FALSE]
+          invalid_grps <- names(tb_id)[!valid_mask]
+          if (length(invalid_grps) > 0L && nrow(res) > 0L) {
+            res <- res[!(as.character(res$cluster) %in% invalid_grps), , drop = FALSE]
             res$cluster <- droplevels(res$cluster)
           }
           if (!is.null(features)) res <- res[res$gene %in% features, , drop = FALSE]
@@ -1206,7 +1258,14 @@ fastsc_activate <- function(targets = c("Read10X",
           !isTRUE(storeRanks) && (use_slot %in% c("data", "counts")) &&
           length(extra_args) == 0L) {
         use_assay <- if (is.null(assay)) SeuratObject::DefaultAssay(obj) else assay
-        has_counts <- tryCatch({
+        # When slot = "data", strictly verify standard LogNormalize so SCT / integrated /
+        # custom-normalized assays never silently rank raw counts!
+        slot_ok <- if (identical(use_slot, "data")) {
+          .fastsc_is_std_lognorm_assay(obj, use_assay, allow_custom_sf = TRUE)
+        } else {
+          TRUE
+        }
+        has_counts <- slot_ok && tryCatch({
           length(fastsc_get_counts_list(obj, assay = use_assay)) >= 1L
         }, error = function(e) FALSE)
         if (has_counts) {
@@ -1245,23 +1304,48 @@ fastsc_activate <- function(targets = c("Read10X",
                                                chunk.size = 1000,
                                                BPPARAM = NULL,
                                                ...) {
-      f_named <- features
-      if (is.null(names(f_named))) names(f_named) <- paste0("signature_", seq_along(f_named))
-      names(f_named) <- paste0(names(f_named), name)
-      fastsc_score_genes(
-        obj         = matrix,
-        features    = f_named,
-        method      = "ucell",
-        max_rank    = as.integer(maxRank),
-        w_neg       = as.numeric(w_neg),
-        add_to_meta = FALSE
+      extra_args <- list(...)
+      can_fast <- length(extra_args) == 0L && is.list(features)
+      mat_use <- NULL
+      if (can_fast) {
+        if (base::inherits(matrix, "dgCMatrix")) {
+          if (all(is.finite(matrix@x)) && all(matrix@x >= 0)) mat_use <- matrix
+        } else if (base::inherits(matrix, "Matrix")) {
+          sp <- tryCatch(methods::as(matrix, "dgCMatrix"), error = function(e) NULL)
+          if (!is.null(sp) && all(is.finite(sp@x)) && all(sp@x >= 0)) mat_use <- sp
+        } else if (is.matrix(matrix) && is.numeric(matrix)) {
+          if (all(is.finite(matrix)) && all(matrix >= 0)) {
+            mat_use <- methods::as(Matrix::Matrix(matrix, sparse = TRUE), "dgCMatrix")
+          }
+        }
+      }
+      if (!is.null(mat_use)) {
+        f_named <- features
+        if (is.null(names(f_named))) names(f_named) <- paste0("signature_", seq_along(f_named))
+        names(f_named) <- paste0(names(f_named), name)
+        return(fastsc_score_genes(
+          obj         = mat_use,
+          features    = f_named,
+          method      = "ucell",
+          max_rank    = as.integer(maxRank),
+          w_neg       = as.numeric(w_neg),
+          add_to_meta = FALSE
+        ))
+      }
+      if (!requireNamespace("UCell", quietly = TRUE)) {
+        stop("Package 'UCell' is required for fallback ScoreSignatures_UCell() arguments.")
+      }
+      fb_args <- list(
+        matrix = matrix, features = features, maxRank = maxRank, w_neg = w_neg,
+        name = name, ncores = ncores, chunk.size = chunk.size, BPPARAM = BPPARAM
       )
+      do.call(UCell::ScoreSignatures_UCell, c(fb_args, extra_args))
     }
     activated <- c(activated, "AddModuleScore_UCell", "ScoreSignatures_UCell")
   }
 
   # ==========================================================================
-  # 11. Drop-in AggregateExpression
+  # 11. Drop-in AggregateExpression (counts-only fast path + multi-assay guard!)
   # ==========================================================================
   if ("AggregateExpression" %in% targets) {
     drop_env$AggregateExpression <- function(object,
@@ -1278,16 +1362,24 @@ fastsc_activate <- function(targets = c("Read10X",
       use_slot <- if (!is.null(layer)) layer else slot
       if (base::inherits(object, "Seurat") && !isTRUE(return.seurat) &&
           is.null(add.ident) && identical(use_slot, "counts") && length(extra_args) == 0L) {
-        use_assays <- if (is.null(assays)) SeuratObject::DefaultAssay(object) else assays
-        if (length(use_assays) == 1L) {
+        all_assays <- SeuratObject::Assays(object)
+        # When assays = NULL and multiple assays exist, fall back so other assays are never silently dropped!
+        use_assays <- if (is.null(assays)) {
+          if (length(all_assays) == 1L) all_assays else NULL
+        } else {
+          assays
+        }
+        if (!is.null(use_assays) && length(use_assays) == 1L && (use_assays %in% all_assays)) {
           has_counts <- tryCatch({
             length(fastsc_get_counts_list(object, assay = use_assays)) >= 1L
           }, error = function(e) FALSE)
           if (has_counts) {
             pb <- if (identical(group.by, "ident")) {
-              fastsc_pseudobulk(object, group_vec = SeuratObject::Idents(object), assay = use_assays)
+              fastsc_pseudobulk(object, group_vec = SeuratObject::Idents(object),
+                                assay = use_assays, what = "counts")
             } else {
-              fastsc_pseudobulk(object, group.by = group.by, assay = use_assays, sep = "_")
+              fastsc_pseudobulk(object, group.by = group.by,
+                                assay = use_assays, sep = "_", what = "counts")
             }
             mat <- pb$counts
             if (!is.null(features)) mat <- mat[base::intersect(features, base::rownames(mat)), , drop = FALSE]
@@ -1334,8 +1426,9 @@ fastsc_activate <- function(targets = c("Read10X",
                                  version = NULL,
                                  compress = TRUE,
                                  refhook = NULL) {
+      # Strict identical(ascii, FALSE) rejects ascii = NA and ascii = TRUE cleanly
       can_fast <- is.character(file) && length(file) == 1L && nzchar(file) &&
-        !isTRUE(ascii) &&
+        identical(ascii, FALSE) &&
         is.null(refhook) &&
         (is.null(version) || identical(as.integer(version), 3L))
 
@@ -1359,7 +1452,7 @@ fastsc_activate <- function(targets = c("Read10X",
         }
       }
 
-      # Explicit compress = "bzip2" / "xz" / FALSE, format = "base", or connection -> base::saveRDS
+      # Explicit compress = "bzip2" / "xz" / FALSE, ascii = TRUE/NA, or connection -> base::saveRDS
       base::saveRDS(
         object   = object,
         file     = file,
@@ -1387,11 +1480,14 @@ fastsc_activate <- function(targets = c("Read10X",
   }
 
   if (isTRUE(verbose)) {
+    blas_now <- .fastsc_get_blas_threads()
+    blas_str <- if (is.na(blas_now)) "unknown" else as.character(blas_now)
     message(sprintf(
-      "[FastSC v%s] Drop-in mode ACTIVE (latency=%dT, compute=%dT, BLAS=1) | Accelerated (%d): %s",
+      "[FastSC v%s] Drop-in mode ACTIVE (latency=%dT, compute=%dT, BLAS=%s) | Accelerated (%d): %s",
       as.character(utils::packageVersion("FastSC")),
       fastsc_threads(track = "latency"),
       fastsc_threads(track = "compute"),
+      blas_str,
       length(activated),
       paste(activated, collapse = ", ")
     ))
@@ -1401,8 +1497,9 @@ fastsc_activate <- function(targets = c("Read10X",
 
 #' Deactivate FastSC Drop-In Acceleration Layer
 #'
-#' Cleanly detaches `"FastSC:dropin"` from R's search path so all calls return
-#' to their original package implementations.
+#' Cleanly detaches `"FastSC:dropin"` from R's search path and restores the
+#' pre-activation BLAS, OpenMP, RcppParallel, and `options("fastsc.threads")`
+#' thread settings so all calls return to their original package behavior.
 #'
 #' @param verbose Logical; print confirmation message (default `TRUE`).
 #' @return Invisibly returns `TRUE` if detached, `FALSE` if already inactive.
@@ -1411,24 +1508,34 @@ fastsc_deactivate <- function(verbose = TRUE) {
   .fastsc_dropin_state$repin_active <- FALSE
   .fastsc_dropin_state$drop_env <- NULL
   .fastsc_dropin_state$last_knn <- NULL
+  detached <- FALSE
   if (.FASTSC_ENV_NAME %in% search()) {
     detach(.FASTSC_ENV_NAME, character.only = TRUE)
-    if (isTRUE(verbose)) message("[FastSC] Drop-in acceleration deactivated.")
-    return(invisible(TRUE))
+    detached <- TRUE
   }
-  if (isTRUE(verbose)) message("[FastSC] Drop-in acceleration was not active.")
-  invisible(FALSE)
+  if (!is.null(.fastsc_dropin_state$saved_threads)) {
+    .fastsc_restore_thread_state(.fastsc_dropin_state$saved_threads)
+    .fastsc_dropin_state$saved_threads <- NULL
+  }
+  if (isTRUE(verbose)) {
+    if (detached) {
+      message("[FastSC] Drop-in acceleration deactivated and thread settings restored.")
+    } else {
+      message("[FastSC] Drop-in acceleration was not active.")
+    }
+  }
+  invisible(detached)
 }
 
 #' Inspect Active FastSC Configuration & Drop-In Status
 #'
 #' Reports installed version, active heterogeneous split-track thread budgets,
-#' `zstd` availability, search-path position, and which Seurat/Harmony/UCell/IO
-#' functions are currently accelerated by [fastsc_activate()].
+#' live BLAS thread count, `zstd` availability, search-path position, and which
+#' Seurat/Harmony/UCell/IO functions are currently accelerated by [fastsc_activate()].
 #'
 #' @return A list with `version`, `active`, `search_pos`,
-#'   `accelerated_functions`, `latency_threads`, `compute_threads`, and
-#'   `zstd_available`.
+#'   `accelerated_functions`, `latency_threads`, `compute_threads`,
+#'   `blas_threads`, and `zstd_available`.
 #' @export
 fastsc_status <- function() {
   if (isTRUE(.fastsc_dropin_state$repin_active)) {
@@ -1439,6 +1546,8 @@ fastsc_status <- function() {
   is_active <- length(pos) == 1L
   fns <- if (is_active) ls(pos = pos) else character(0)
   zstd_ok <- nzchar(Sys.which("zstd")) || fast_fscr_has_zstd_cpp()
+  blas_th <- .fastsc_get_blas_threads()
+  blas_str <- if (is.na(blas_th)) "unknown" else as.character(blas_th)
   info <- list(
     version               = as.character(utils::packageVersion("FastSC")),
     active                = is_active,
@@ -1446,14 +1555,15 @@ fastsc_status <- function() {
     accelerated_functions = fns,
     latency_threads       = fastsc_threads(track = "latency"),
     compute_threads       = fastsc_threads(track = "compute"),
+    blas_threads          = blas_th,
     zstd_available        = zstd_ok
   )
   message(sprintf(
-    "[FastSC v%s] Drop-in=%s%s | Threads: latency=%dT / compute=%dT (BLAS=1) | zstd=%s | Functions (%d): %s",
+    "[FastSC v%s] Drop-in=%s%s | Threads: latency=%dT / compute=%dT (BLAS=%s) | zstd=%s | Functions (%d): %s",
     info$version,
     if (is_active) "ON" else "OFF",
     if (is_active) sprintf(" (pos=%d)", info$search_pos) else "",
-    info$latency_threads, info$compute_threads,
+    info$latency_threads, info$compute_threads, blas_str,
     if (zstd_ok) "YES" else "NO",
     length(fns),
     if (length(fns) > 0L) paste(fns, collapse = ", ") else "(explicit fastsc_* mode)"

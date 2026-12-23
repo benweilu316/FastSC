@@ -1,18 +1,17 @@
 // ============================================================================
-// FastSC v3.2 — 40-Core Zero-Dense Native Doublet Detection Engine
-//   - Exact Zero-Dense Scrublet (Wolock et al. 2019 / scanpy.pp.scrublet):
-//       * Single-pass OpenMP 20-bin normalized dispersion HVG selection
-//       * Zero-Dense Sparse + Low-Rank CholeskyQR2 Randomized SVD on obs cells
-//       * Affine Convex-Combination Identity (0.5 ms exact O(N_sim * K)
-//         machine-precision virtual doublet projection when log_transform=FALSE!)
-//       * Zero-Materialization online dual-column sparse projection when
-//         log_transform=TRUE or umi_subsampling < 1.0
-//   - Hybrid scDblFinder-Inspired Classifier (zero external dependencies):
-//       * Multi-scale Gaussian-weighted kNN doublet density + local obs/sim
-//         distance ratio + heavily regularized depth features
-//       * 2-round iteratively decontaminated L2-regularized IRLS (7x7 Cholesky)
-//       * Exact Bayesian prior calibration + bimodal minimum threshold +
-//         overload physical guard against catastrophic over-calling
+// FastSC v3.3.1 — 40-Core Zero-Dense Native Doublet Detection Engine
+//   - Exact Zero-Dense Scrublet (reference = "scanpy" | "scrublet"):
+//       * OpenMP-safe pre-allocated reduction buffers (safe when actual team < T)
+//       * Unified PCA projection operator Z_obs = A_obs * V matching Z_sim = A_sim * V
+//       * Fixed Scanpy log_transform=TRUE order: normalize_total(median) -> log1p
+//         -> HVG normalize_total(1e6); plus original Scrublet full-UMI log10 path
+//       * Unbiased parent pair sampling + per-sim-cell SplitMix64 deterministic RNG
+//       * Skips unused sorted_union_count depth scan in Scrublet mode
+//   - Hybrid scDblFinder-Inspired Classifier:
+//       * Does not borrow mismatched Scrublet SE for Hybrid z_score (returns NA)
+//   - FAISS-Inspired IVF-Flat SIMD KNN:
+//       * Difference-squared L2 (eliminates float cancellation on large-offset vectors)
+//       * Double-precision final neighbor distances + deterministic tie-breaking
 // ============================================================================
 
 #include "fastsc_common.h"
@@ -41,6 +40,13 @@ inline double fast_median(std::vector<double> v) {
   return m;
 }
 
+inline uint64_t splitmix64_hash(uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
 // Compute exact union cardinality of two sorted CSC columns (for simulated doublet nFeature)
 inline int32_t sorted_union_count(const int* r1, int n1, const int* r2, int n2) {
   int i = 0, j = 0, cnt = 0;
@@ -54,9 +60,7 @@ inline int32_t sorted_union_count(const int* r1, int n1, const int* r2, int n2) 
   return cnt;
 }
 
-// Pure-C++ skimage.filters.threshold_minimum equivalent on 256-bin histogram
-// Smooths histogram iteratively with 1D Gaussian kernel (sigma=1) until <= 2 local maxima remain,
-// then returns the midpoint of the minimum valley between the two modes.
+// Pure-C++ skimage.filters.threshold_minimum equivalent on 100-bin histogram
 inline bool find_bimodal_valley_threshold(const std::vector<double>& scores_sim,
                                           double& thr_out) {
   if (scores_sim.size() < 50) return false;
@@ -77,7 +81,6 @@ inline bool find_bimodal_valley_threshold(const std::vector<double>& scores_sim,
     hist[b] += 1.0;
   }
 
-  // Uniform 3-point binomial smoothing [0.25, 0.5, 0.25] until <= 2 prominent modes remain
   std::vector<double> tmp(NB, 0.0);
   std::vector<int> peaks;
   peaks.reserve(32);
@@ -85,7 +88,7 @@ inline bool find_bimodal_valley_threshold(const std::vector<double>& scores_sim,
   auto find_peaks = [&](const std::vector<double>& h, std::vector<int>& pk) {
     pk.clear();
     double hmax = *std::max_element(h.begin(), h.end());
-    double min_prom = hmax * 0.05; // ignore tiny sampling bumps <5% of main mode
+    double min_prom = hmax * 0.05;
     for (int i = 1; i < NB - 1; ++i) {
       if (h[i] > h[i - 1] && h[i] >= h[i + 1] && h[i] >= min_prom) {
         pk.push_back(i);
@@ -144,8 +147,24 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
                           int q_iter = 3,
                           int n_threads = 24,
                           int seed = 42,
-                          const IntegerVector& col_idx1 = IntegerVector::create()) {
+                          const IntegerVector& col_idx1 = IntegerVector::create(),
+                          std::string reference = "scanpy",
+                          bool compute_sim_depth = true) {
+  BlasThreadGuard blas_guard(1);
+
+  if (reference != "scanpy" && reference != "scrublet") {
+    stop("reference must be 'scanpy' or 'scrublet', got '%s'.", reference.c_str());
+  }
+  const bool ref_scrublet = (reference == "scrublet");
+  if (!std::isfinite(sim_doublet_ratio) || sim_doublet_ratio <= 0.0) {
+    stop("sim_doublet_ratio must be positive finite.");
+  }
+  if (!std::isfinite(umi_subsampling) || umi_subsampling <= 0.0 || umi_subsampling > 1.0) {
+    stop("umi_subsampling must be in (0, 1].");
+  }
+
   IntegerVector dims = counts_mat.slot("Dim");
+  if (dims.size() < 2) stop("Invalid dgCMatrix Dim slot.");
   int G = dims[0];
   int N_mat = dims[1];
   int N = (col_idx1.size() > 0) ? col_idx1.size() : N_mat;
@@ -166,48 +185,62 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
   IntegerVector i_vec = counts_mat.slot("i");
   IntegerVector p_vec = counts_mat.slot("p");
   NumericVector x_vec = counts_mat.slot("x");
+  if (p_vec.size() != N_mat + 1 || i_vec.size() != x_vec.size() ||
+      p_vec[0] != 0 || p_vec[N_mat] != i_vec.size()) {
+    stop("Corrupt dgCMatrix slots in fast_doublet_pca_cpp.");
+  }
   const int*    ci = i_vec.begin();
   const int*    cp = p_vec.begin();
   const double* cx = x_vec.begin();
 
   int T = effective_threads(n_threads);
 
-  // 1. Single-pass cell UMI, cell nFeature, gene nnz, gene sum (zero-copy over cols[])
+  // 1. Single-pass cell UMI, cell nFeature, gene nnz, gene sum
+  //    P0-15 FIX: pre-allocate all T thread buffers OUTSIDE OpenMP parallel region!
   std::vector<double>  cell_umi(N, 0.0);
   std::vector<int32_t> cell_ngenes(N, 0);
-  std::vector<std::vector<int32_t>> t_gnnz(T);
-  std::vector<std::vector<double>>  t_gsum(T);
+  std::vector<std::vector<int32_t>>     t_gnnz(T, std::vector<int32_t>(G, 0));
+  std::vector<std::vector<long double>> t_gsum(T, std::vector<long double>(G, 0.0L));
+  std::atomic<int> err_code(0);
 
 #ifdef _OPENMP
   #pragma omp parallel num_threads(T)
 #endif
   {
     int tid = current_thread_id();
-    t_gnnz[tid].assign(G, 0);
-    t_gsum[tid].assign(G, 0.0);
     auto& gn = t_gnnz[tid];
     auto& gs = t_gsum[tid];
 #ifdef _OPENMP
-    #pragma omp for schedule(dynamic, 128)
+    #pragma omp for schedule(static)
 #endif
     for (int j = 0; j < N; ++j) {
+      if (err_code.load(std::memory_order_relaxed) != 0) continue;
       int col = cols[j];
       int s = cp[col], e = cp[col + 1];
       double u = 0.0;
       int32_t ng = 0;
       for (int idx = s; idx < e; ++idx) {
+        int g = ci[idx];
+        if (g < 0 || g >= G) { err_code.store(3, std::memory_order_relaxed); break; }
         double v = cx[idx];
+        if (!std::isfinite(v)) { err_code.store(1, std::memory_order_relaxed); break; }
+        if (v < 0.0) { err_code.store(2, std::memory_order_relaxed); break; }
         if (v > 0.0) {
           u += v;
           ng++;
-          int g = ci[idx];
           gn[g]++;
-          gs[g] += v;
+          gs[g] += static_cast<long double>(v);
         }
       }
       cell_umi[j] = u;
       cell_ngenes[j] = ng;
     }
+  }
+  {
+    int ec = err_code.load();
+    if (ec == 1) stop("fast_doublet_pca_cpp: non-finite (NA/NaN/Inf) value in counts matrix.");
+    if (ec == 2) stop("fast_doublet_pca_cpp: negative count in counts matrix.");
+    if (ec == 3) stop("fast_doublet_pca_cpp: corrupt dgCMatrix row index.");
   }
 
   std::vector<int32_t> gene_ncells(G, 0);
@@ -217,10 +250,10 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
 #endif
   for (int g = 0; g < G; ++g) {
     int32_t nc = 0;
-    double gs = 0.0;
+    long double gs = 0.0L;
     for (int t = 0; t < T; ++t) { nc += t_gnnz[t][g]; gs += t_gsum[t][g]; }
     gene_ncells[g] = nc;
-    gene_sum[g] = gs;
+    gene_sum[g] = static_cast<double>(gs);
   }
 
   // Median total UMI (matching scanpy.pp.normalize_total(target_sum=None))
@@ -239,26 +272,32 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
       n_cand++;
     }
   }
+  // P1-15 FIX: recompute n_cand cleanly without double-counting already selected genes
   if (n_cand < 10) {
+    n_cand = 0;
     for (int g = 0; g < G; ++g) {
-      if (gene_ncells[g] >= 1) { cand_gene[g] = 1; n_cand++; }
+      if (gene_ncells[g] >= 1) {
+        cand_gene[g] = 1;
+        n_cand++;
+      } else {
+        cand_gene[g] = 0;
+      }
     }
   }
   if (n_cand < 2) stop("Fewer than 2 expressed genes available for doublet detection.");
 
-  std::vector<std::vector<long double>> t_nsum(T);
-  std::vector<std::vector<long double>> t_nsq(T);
+  // P0-15 FIX: pre-allocate all T thread buffers OUTSIDE OpenMP parallel region!
+  std::vector<std::vector<long double>> t_nsum(T, std::vector<long double>(G, 0.0L));
+  std::vector<std::vector<long double>> t_nsq(T, std::vector<long double>(G, 0.0L));
 #ifdef _OPENMP
   #pragma omp parallel num_threads(T)
 #endif
   {
     int tid = current_thread_id();
-    t_nsum[tid].assign(G, 0.0L);
-    t_nsq[tid].assign(G, 0.0L);
     auto& s1 = t_nsum[tid];
     auto& s2 = t_nsq[tid];
 #ifdef _OPENMP
-    #pragma omp for schedule(dynamic, 128)
+    #pragma omp for schedule(static)
 #endif
     for (int j = 0; j < N; ++j) {
       double u = cell_umi[j];
@@ -299,6 +338,9 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
     if (ml > max_ml) max_ml = ml;
     valid_g.push_back(g);
   }
+  if (static_cast<int>(valid_g.size()) < 2) {
+    stop("Fewer than 2 valid expressed genes available for doublet detection.");
+  }
 
   // 20 equal-width bins on mean_log (matching scanpy.pp.highly_variable_genes seurat flavor)
   constexpr int NBINS = 20;
@@ -332,7 +374,9 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
   if (n_hvg_max > 0) {
     hvg_idx = valid_g;
     std::sort(hvg_idx.begin(), hvg_idx.end(),
-              [&](int a, int b) { return disp_norm[a] > disp_norm[b]; });
+              [&](int a, int b) {
+                return (disp_norm[a] != disp_norm[b]) ? (disp_norm[a] > disp_norm[b]) : (a < b);
+              });
     if (static_cast<int>(hvg_idx.size()) > n_hvg_max) hvg_idx.resize(n_hvg_max);
     std::sort(hvg_idx.begin(), hvg_idx.end());
   } else {
@@ -341,29 +385,40 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
         hvg_idx.push_back(g);
       }
     }
-    // Safety fallback if too few genes passed strict seurat HVG thresholds
     int min_req = std::min<int>(static_cast<int>(valid_g.size()), std::max(50, n_pcs * 3));
     if (static_cast<int>(hvg_idx.size()) < min_req) {
       hvg_idx = valid_g;
       std::sort(hvg_idx.begin(), hvg_idx.end(),
-                [&](int a, int b) { return disp_norm[a] > disp_norm[b]; });
+                [&](int a, int b) {
+                  return (disp_norm[a] != disp_norm[b]) ? (disp_norm[a] > disp_norm[b]) : (a < b);
+                });
       hvg_idx.resize(std::min<int>(static_cast<int>(hvg_idx.size()), std::max(min_req, 500)));
       std::sort(hvg_idx.begin(), hvg_idx.end());
     }
   }
 
   int H = static_cast<int>(hvg_idx.size());
-  int K = std::min({n_pcs, H - 1, N - 1});
-  if (K < 2) K = std::min({2, H, N});
+  int K = std::min({n_pcs, H, N});
+  if (K > 2) K = std::min({n_pcs, std::max(2, H - 1), std::max(2, N - 1)});
+  if (K < 1) K = 1;
 
   std::vector<int> g2h(G, -1);
   for (int h = 0; h < H; ++h) g2h[hvg_idx[h]] = h;
 
-  // 3. Extract compact HVG-only CSC (only H genes -> tiny & cache-hot!)
+  // 3. Extract compact HVG-only CSC + reference-exact normalization factors
+  //    reference == "scanpy":
+  //      - log_transform == false: N_H(x_H) = 1e6 * x_H / hvg_umi
+  //        (exact algebraic identity with N_H(m * x_H / cell_umi))
+  //      - log_transform == true : N_H(log1p(m * x_H / cell_umi))
+  //        (matches scanpy 1.11/1.13: total-count median norm BEFORE log1p, then HVG 1e6 norm!)
+  //    reference == "scrublet":
+  //      - log_transform == false: 1e6 * x_H / cell_umi
+  //      - log_transform == true : log10(1 + 1e6 * x_H / cell_umi)
+  constexpr double TARGET_SUM = 1e6;
   std::vector<int64_t> hp(N + 1, 0);
   std::vector<double>  hvg_umi(N, 0.0);
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(dynamic, 128) num_threads(T)
+  #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int j = 0; j < N; ++j) {
     int col = cols[j];
@@ -385,15 +440,27 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
 
   std::vector<int32_t> hi(static_cast<size_t>(h_nnz));
   std::vector<double>  hx(static_cast<size_t>(h_nnz));
-  std::vector<double>  h_norm_sum(N, 0.0); // denominator for normalize_total(1e6)
+  std::vector<double>  obs_pre_fac(N, 0.0);
+  std::vector<double>  obs_post_fac(N, 0.0);
 
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(dynamic, 128) num_threads(T)
+  #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int j = 0; j < N; ++j) {
     int col = cols[j];
     int s = cp[col], e = cp[col + 1];
     int64_t dst = hp[j];
+
+    double pre_f = 0.0;
+    if (ref_scrublet) {
+      pre_f = (cell_umi[j] > 0.0) ? (TARGET_SUM / cell_umi[j]) : 0.0;
+    } else if (log_transform) {
+      pre_f = (cell_umi[j] > 0.0) ? (med_umi / cell_umi[j]) : 0.0;
+    } else {
+      pre_f = 1.0;
+    }
+    obs_pre_fac[j] = pre_f;
+
     double s_log = 0.0;
     for (int idx = s; idx < e; ++idx) {
       int h = g2h[ci[idx]];
@@ -401,15 +468,35 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
         hi[static_cast<size_t>(dst)] = h;
         double v = cx[idx];
         hx[static_cast<size_t>(dst)] = v;
-        if (log_transform) s_log += std::log1p(v);
+        if (!ref_scrublet && log_transform && pre_f > 0.0) {
+          s_log += std::log1p(v * pre_f);
+        }
         dst++;
       }
     }
-    h_norm_sum[j] = log_transform ? s_log : hvg_umi[j];
+    if (ref_scrublet) {
+      obs_post_fac[j] = 1.0;
+    } else if (log_transform) {
+      obs_post_fac[j] = (s_log > 0.0) ? (TARGET_SUM / s_log) : 0.0;
+    } else {
+      obs_post_fac[j] = (hvg_umi[j] > 0.0) ? (TARGET_SUM / hvg_umi[j]) : 0.0;
+    }
   }
 
-  // Compute per-HVG mean & stdev on target_sum=1e6 normalized obs matrix (zero dense!)
-  constexpr double TARGET_SUM = 1e6;
+  auto calc_obs_norm = [&](int j, double v) -> double {
+    if (ref_scrublet) {
+      double scaled = v * obs_pre_fac[j];
+      return log_transform ? std::log10(1.0 + scaled) : scaled;
+    } else {
+      return log_transform ? (std::log1p(v * obs_pre_fac[j]) * obs_post_fac[j])
+                           : (v * obs_post_fac[j]);
+    }
+  };
+  auto obs_is_active = [&](int j) -> bool {
+    return ref_scrublet ? (obs_pre_fac[j] > 0.0) : (obs_post_fac[j] > 0.0);
+  };
+
+  // Compute per-HVG mean & stdev on normalized obs matrix (zero dense!)
   std::vector<std::vector<long double>> th_m(T, std::vector<long double>(H, 0.0L));
   std::vector<std::vector<long double>> th_s2(T, std::vector<long double>(H, 0.0L));
 
@@ -421,17 +508,14 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
     auto& sm = th_m[tid];
     auto& s2 = th_s2[tid];
 #ifdef _OPENMP
-    #pragma omp for schedule(dynamic, 128)
+    #pragma omp for schedule(static)
 #endif
     for (int j = 0; j < N; ++j) {
-      double denom = h_norm_sum[j];
-      if (denom <= 0.0) continue;
-      double inv_d = TARGET_SUM / denom;
+      if (!obs_is_active(j)) continue;
       int64_t s = hp[j], e = hp[j + 1];
       for (int64_t idx = s; idx < e; ++idx) {
         int h = hi[static_cast<size_t>(idx)];
-        double v = hx[static_cast<size_t>(idx)];
-        double xv = (log_transform ? std::log1p(v) : v) * inv_d;
+        double xv = calc_obs_norm(j, hx[static_cast<size_t>(idx)]);
         sm[h] += static_cast<long double>(xv);
         s2[h] += static_cast<long double>(xv) * static_cast<long double>(xv);
       }
@@ -457,11 +541,11 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
   std::mt19937_64 rng(static_cast<uint64_t>(seed));
   std::normal_distribution<double> ndist(0.0, 1.0);
 
-  std::vector<double> Omega(static_cast<size_t>(H) * L);
+  std::vector<double> Omega(static_cast<size_t>(H) * static_cast<size_t>(L));
   for (size_t idx = 0; idx < Omega.size(); ++idx) Omega[idx] = ndist(rng);
 
-  std::vector<float> Y(static_cast<size_t>(N) * L, 0.0f);
-  std::vector<double> W(static_cast<size_t>(H) * L, 0.0);
+  std::vector<float>  Y(static_cast<size_t>(N) * static_cast<size_t>(L), 0.0f);
+  std::vector<double> W(static_cast<size_t>(H) * static_cast<size_t>(L), 0.0);
 
   // Helper: Y = A * M (M is H x L row-major double, Y is N x L row-major float)
   auto apply_A = [&](const std::vector<double>& M_mat, std::vector<float>& Y_out) {
@@ -469,7 +553,7 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
     for (int h = 0; h < H; ++h) {
       double b = g_shift[h];
       if (b == 0.0) continue;
-      const double* mr = &M_mat[static_cast<size_t>(h) * L];
+      const double* mr = &M_mat[static_cast<size_t>(h) * static_cast<size_t>(L)];
       for (int c = 0; c < L; ++c) shift_M[c] += b * mr[c];
     }
 #ifdef _OPENMP
@@ -478,44 +562,40 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
     {
       std::vector<double> acc(L);
 #ifdef _OPENMP
-      #pragma omp for schedule(dynamic, 128)
+      #pragma omp for schedule(static)
 #endif
       for (int j = 0; j < N; ++j) {
         for (int c = 0; c < L; ++c) acc[c] = -shift_M[c];
-        double denom = h_norm_sum[j];
-        if (denom > 0.0) {
-          double inv_d = TARGET_SUM / denom;
+        if (obs_is_active(j)) {
           int64_t s = hp[j], e = hp[j + 1];
           for (int64_t idx = s; idx < e; ++idx) {
             int h = hi[static_cast<size_t>(idx)];
             double sc = g_scale[h];
             if (sc == 0.0) continue;
-            double v = hx[static_cast<size_t>(idx)];
-            double wval = (log_transform ? std::log1p(v) : v) * inv_d * sc;
-            const double* mr = &M_mat[static_cast<size_t>(h) * L];
+            double wval = calc_obs_norm(j, hx[static_cast<size_t>(idx)]) * sc;
+            const double* mr = &M_mat[static_cast<size_t>(h) * static_cast<size_t>(L)];
             for (int c = 0; c < L; ++c) acc[c] += wval * mr[c];
           }
         }
-        float* yr = &Y_out[static_cast<size_t>(j) * L];
+        float* yr = &Y_out[static_cast<size_t>(j) * static_cast<size_t>(L)];
         for (int c = 0; c < L; ++c) yr[c] = static_cast<float>(acc[c]);
       }
     }
   };
 
-  // Pre-allocate thread-local scratch buffers once for apply_AT (zero repeated page faults!)
-  std::vector<std::vector<double>> t_qsum_buf(T, std::vector<double>(L, 0.0));
-  std::vector<std::vector<double>> t_W_buf(T);
-#ifdef _OPENMP
-  #pragma omp parallel num_threads(T)
-#endif
-  {
-    int tid = current_thread_id();
-    t_W_buf[tid].resize(static_cast<size_t>(H) * L, 0.0);
-  }
+  // P0-15 FIX: Pre-allocate ALL T thread-local scratch buffers OUTSIDE parallel regions!
+  // Using long double accumulation also makes W virtually bit-invariant across thread counts!
+  std::vector<std::vector<long double>> t_qsum_buf(T, std::vector<long double>(L, 0.0L));
+  std::vector<std::vector<long double>> t_W_buf(
+    T, std::vector<long double>(static_cast<size_t>(H) * static_cast<size_t>(L), 0.0L)
+  );
 
   // Helper: W = A^T * Q (Q is N x L row-major float, W is H x L row-major double)
   auto apply_AT = [&](const std::vector<float>& Q_mat, std::vector<double>& W_out) {
-    std::vector<double> q_col_sum(L, 0.0);
+    for (int t = 0; t < T; ++t) {
+      std::fill(t_qsum_buf[t].begin(), t_qsum_buf[t].end(), 0.0L);
+      std::fill(t_W_buf[t].begin(), t_W_buf[t].end(), 0.0L);
+    }
 
 #ifdef _OPENMP
     #pragma omp parallel num_threads(T)
@@ -524,53 +604,48 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
       int tid = current_thread_id();
       auto& qs = t_qsum_buf[tid];
       auto& wl = t_W_buf[tid];
-      std::fill(qs.begin(), qs.end(), 0.0);
-      std::fill(wl.begin(), wl.end(), 0.0);
 #ifdef _OPENMP
-      #pragma omp for schedule(dynamic, 128)
+      #pragma omp for schedule(static)
 #endif
       for (int j = 0; j < N; ++j) {
-        const float* qr = &Q_mat[static_cast<size_t>(j) * L];
-        for (int c = 0; c < L; ++c) qs[c] += static_cast<double>(qr[c]);
-        double denom = h_norm_sum[j];
-        if (denom <= 0.0) continue;
-        double inv_d = TARGET_SUM / denom;
+        const float* qr = &Q_mat[static_cast<size_t>(j) * static_cast<size_t>(L)];
+        for (int c = 0; c < L; ++c) qs[c] += static_cast<long double>(qr[c]);
+        if (!obs_is_active(j)) continue;
         int64_t s = hp[j], e = hp[j + 1];
         for (int64_t idx = s; idx < e; ++idx) {
           int h = hi[static_cast<size_t>(idx)];
           double sc = g_scale[h];
           if (sc == 0.0) continue;
-          double v = hx[static_cast<size_t>(idx)];
-          double wval = (log_transform ? std::log1p(v) : v) * inv_d * sc;
-          double* wr = &wl[static_cast<size_t>(h) * L];
-          for (int c = 0; c < L; ++c) wr[c] += wval * static_cast<double>(qr[c]);
+          long double wval = static_cast<long double>(calc_obs_norm(j, hx[static_cast<size_t>(idx)]) * sc);
+          long double* wr = &wl[static_cast<size_t>(h) * static_cast<size_t>(L)];
+          for (int c = 0; c < L; ++c) wr[c] += wval * static_cast<long double>(qr[c]);
         }
       }
     }
 
+    std::vector<long double> q_col_sum(L, 0.0L);
     for (int c = 0; c < L; ++c) {
-      double s = 0.0;
+      long double s = 0.0L;
       for (int t = 0; t < T; ++t) s += t_qsum_buf[t][c];
       q_col_sum[c] = s;
     }
 
-    W_out.resize(static_cast<size_t>(H) * L);
+    W_out.resize(static_cast<size_t>(H) * static_cast<size_t>(L));
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(T)
 #endif
     for (int h = 0; h < H; ++h) {
-      double b = g_shift[h];
-      double* wr = &W_out[static_cast<size_t>(h) * L];
+      long double b = static_cast<long double>(g_shift[h]);
+      double* wr = &W_out[static_cast<size_t>(h) * static_cast<size_t>(L)];
       for (int c = 0; c < L; ++c) {
-        double acc = -b * q_col_sum[c];
-        for (int t = 0; t < T; ++t) acc += t_W_buf[t][static_cast<size_t>(h) * L + c];
-        wr[c] = acc;
+        long double acc = -b * q_col_sum[c];
+        for (int t = 0; t < T; ++t) acc += t_W_buf[t][static_cast<size_t>(h) * static_cast<size_t>(L) + c];
+        wr[c] = static_cast<double>(acc);
       }
     }
   };
 
-  // Randomized subspace iteration (compute track capped to T)
-  int prev_blas = save_and_set_blas_threads(1);
+  // Randomized subspace iteration (BLAS locked to 1 via BlasThreadGuard)
   apply_A(Omega, Y);
   cholqr2_rows_inplace(Y, N, L, T);
   for (int it = 0; it < q_iter; ++it) {
@@ -580,16 +655,19 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
   }
   apply_AT(Y, W); // W = A^T Q (H x L), so B = Q^T A = W^T (L x H)
 
-  // Tiny SVD of B (L x H) via Armadillo with BLAS=1
+  // Tiny SVD of B (L x H) via Armadillo with explicit status check (P1-15)
   arma::mat B_arma(L, H);
   for (int h = 0; h < H; ++h) {
-    const double* wr = &W[static_cast<size_t>(h) * L];
+    const double* wr = &W[static_cast<size_t>(h) * static_cast<size_t>(L)];
     for (int c = 0; c < L; ++c) B_arma(c, h) = wr[c];
   }
   arma::mat U_b, V_b;
   arma::vec s_b;
-  arma::svd_econ(U_b, s_b, V_b, B_arma, "both", "dc");
-  save_and_set_blas_threads(prev_blas);
+  bool svd_ok = arma::svd_econ(U_b, s_b, V_b, B_arma, "both", "dc");
+  if (!svd_ok) svd_ok = arma::svd_econ(U_b, s_b, V_b, B_arma, "both", "std");
+  if (!svd_ok || static_cast<int>(V_b.n_rows) != H || static_cast<int>(V_b.n_cols) < K) {
+    stop("SVD failed in fast_doublet_pca_cpp.");
+  }
 
   // Deterministic sign convention: largest |loading| per PC is positive
   for (int k = 0; k < K; ++k) {
@@ -604,112 +682,140 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
     }
   }
 
-  // Z_obs = Q * (U_b[:, 0:K] * diag(s_b[0:K]))  (N x K)
-  std::vector<double> US(static_cast<size_t>(L) * K);
-  for (int l = 0; l < L; ++l) {
+  // Check N + n_sim 32-bit R matrix row limit (P1-15)
+  int64_t n_sim64 = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(N) * sim_doublet_ratio)));
+  if (static_cast<int64_t>(N) + n_sim64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    stop("Total cells (n_obs + n_sim) exceeds 32-bit R matrix row limit.");
+  }
+  int n_sim = static_cast<int>(n_sim64);
+  int N_tot = N + n_sim;
+
+  // Prepare unified affine loading operator V_row (H x K) & zero-cell projection
+  std::vector<double> zero_proj(K, 0.0);
+  std::vector<double> V_row(static_cast<size_t>(H) * static_cast<size_t>(K));
+  for (int h = 0; h < H; ++h) {
     for (int k = 0; k < K; ++k) {
-      US[static_cast<size_t>(l) * K + k] = U_b(l, k) * s_b(k);
+      double vhk = V_b(h, k);
+      V_row[static_cast<size_t>(h) * static_cast<size_t>(K) + k] = vhk;
+      zero_proj[k] -= g_shift[h] * vhk;
     }
   }
 
-  int n_sim = std::max(1, static_cast<int>(std::llround(static_cast<double>(N) * sim_doublet_ratio)));
-  int N_tot = N + n_sim;
-
-  // Allocate combined embedding matrix Z_all (N_tot x K, column-major R NumericMatrix!)
+  // Allocate combined embedding matrix Z_all (N_tot x K, column-major R NumericMatrix)
   NumericMatrix Z_all(N_tot, K);
   double* zptr = Z_all.begin();
 
+  // P0-16 FIX: Compute Z_obs = A_obs * V using the EXACT same sparse projection operator
+  // as Z_sim = A_sim * V so fast-path convex combination and slow-path direct projection
+  // share the exact same affine operator to machine precision!
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static) num_threads(T)
+  #pragma omp parallel num_threads(T)
 #endif
-  for (int j = 0; j < N; ++j) {
-    const float* qr = &Y[static_cast<size_t>(j) * L];
-    for (int k = 0; k < K; ++k) {
-      double acc = 0.0;
-      for (int l = 0; l < L; ++l) {
-        acc += static_cast<double>(qr[l]) * US[static_cast<size_t>(l) * K + k];
+  {
+    std::vector<double> proj(K);
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
+    for (int j = 0; j < N; ++j) {
+      for (int k = 0; k < K; ++k) proj[k] = zero_proj[k];
+      if (obs_is_active(j)) {
+        int64_t s = hp[j], e = hp[j + 1];
+        for (int64_t idx = s; idx < e; ++idx) {
+          int h = hi[static_cast<size_t>(idx)];
+          double sc = g_scale[h];
+          if (sc == 0.0) continue;
+          double wv = calc_obs_norm(j, hx[static_cast<size_t>(idx)]) * sc;
+          const double* vr = &V_row[static_cast<size_t>(h) * static_cast<size_t>(K)];
+          for (int k = 0; k < K; ++k) proj[k] += wv * vr[k];
+        }
       }
-      zptr[static_cast<size_t>(k) * N_tot + j] = acc;
+      for (int k = 0; k < K; ++k) {
+        zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + j] = proj[k];
+      }
     }
   }
 
-  // 5. Simulate doublet parent pairs (p1, p2) + compute exact sim UMI/nFeature + project!
+  // 5. P1-12 FIX: Unbiased parent pair sampling (uniform over all distinct pairs a != b!)
   IntegerMatrix parents(n_sim, 2);
   int* p1_ptr = parents.begin();
   int* p2_ptr = parents.begin() + n_sim;
   std::mt19937_64 sim_rng(static_cast<uint64_t>(seed) + 1337ULL);
   std::uniform_int_distribution<int> udist(0, N - 1);
+  std::uniform_int_distribution<int> udist_other(0, std::max(0, N - 2));
   for (int m = 0; m < n_sim; ++m) {
     int a = udist(sim_rng);
-    int b = udist(sim_rng);
-    if (N > 1 && b == a) b = (b + 1) % N;
+    int b = (N > 1) ? udist_other(sim_rng) : 0;
+    if (N > 1 && b >= a) b += 1;
     p1_ptr[m] = a + 1;
     p2_ptr[m] = b + 1;
   }
 
-  NumericVector sim_umi(n_sim);
-  IntegerVector sim_ngenes(n_sim);
-  double*  su_ptr = sim_umi.begin();
-  int*     sn_ptr = sim_ngenes.begin();
-
-  // Compute zero-cell projection: -sum_h g_shift[h] * V_b(h, k)
-  std::vector<double> zero_proj(K, 0.0);
-  std::vector<double> V_row(static_cast<size_t>(H) * K);
-  for (int h = 0; h < H; ++h) {
-    for (int k = 0; k < K; ++k) {
-      double vhk = V_b(h, k);
-      V_row[static_cast<size_t>(h) * K + k] = vhk;
-      zero_proj[k] -= g_shift[h] * vhk;
-    }
-  }
+  // Skip unused sorted_union_count depth work when compute_sim_depth == false (Scrublet mode!)
+  NumericVector sim_umi(compute_sim_depth ? n_sim : 0);
+  IntegerVector sim_ngenes(compute_sim_depth ? n_sim : 0);
+  double* su_ptr = compute_sim_depth ? sim_umi.begin() : nullptr;
+  int*    sn_ptr = compute_sim_depth ? sim_ngenes.begin() : nullptr;
 
   bool exact_affine_fastpath = (!log_transform && umi_subsampling >= 0.999999);
+  const uint64_t seed_mix = static_cast<uint64_t>(seed) * 0x517cc1b727220a95ULL;
 
 #ifdef _OPENMP
   #pragma omp parallel num_threads(T)
 #endif
   {
     std::vector<double> proj(K);
-    std::mt19937_64 trng(static_cast<uint64_t>(seed) + 99991ULL + static_cast<uint64_t>(current_thread_id()) * 104729ULL);
+    std::vector<std::pair<int32_t, double>> merged_h;
 #ifdef _OPENMP
     #pragma omp for schedule(dynamic, 256)
 #endif
     for (int m = 0; m < n_sim; ++m) {
       int a = p1_ptr[m] - 1;
       int b = p2_ptr[m] - 1;
-      int ca = cols[a];
-      int cb = cols[b];
-      su_ptr[m] = (cell_umi[a] + cell_umi[b]) * umi_subsampling;
-      sn_ptr[m] = sorted_union_count(ci + cp[ca], cp[ca + 1] - cp[ca],
-                                     ci + cp[cb], cp[cb + 1] - cp[cb]);
+      if (compute_sim_depth) {
+        int ca = cols[a];
+        int cb = cols[b];
+        su_ptr[m] = (cell_umi[a] + cell_umi[b]) * umi_subsampling;
+        sn_ptr[m] = sorted_union_count(ci + cp[ca], cp[ca + 1] - cp[ca],
+                                       ci + cp[cb], cp[cb + 1] - cp[cb]);
+      }
 
       int row_dst = N + m;
       if (exact_affine_fastpath) {
-        // EXACT machine-precision affine convex-combination identity:
-        // x_sim = (Ha/(Ha+Hb))*x_a + (Hb/(Ha+Hb))*x_b  =>  PCA(x_sim) = wa*Z_a + wb*Z_b!
-        double ha = hvg_umi[a], hb = hvg_umi[b];
-        double hsum = ha + hb;
-        if (hsum > 0.0) {
-          double wa = ha / hsum;
-          double wb = hb / hsum;
+        // Exact machine-precision affine convex-combination identity:
+        // - scanpy  : weights proportional to hvg_umi[a], hvg_umi[b]
+        // - scrublet: weights proportional to cell_umi[a], cell_umi[b]
+        double wa_num = ref_scrublet ? cell_umi[a] : hvg_umi[a];
+        double wb_num = ref_scrublet ? cell_umi[b] : hvg_umi[b];
+        double wsum = wa_num + wb_num;
+        if (wsum > 0.0) {
+          double wa = wa_num / wsum;
+          double wb = wb_num / wsum;
           for (int k = 0; k < K; ++k) {
-            double za = zptr[static_cast<size_t>(k) * N_tot + a];
-            double zb = zptr[static_cast<size_t>(k) * N_tot + b];
-            zptr[static_cast<size_t>(k) * N_tot + row_dst] = wa * za + wb * zb;
+            double za = zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + a];
+            double zb = zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + b];
+            zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + row_dst] = wa * za + wb * zb;
           }
         } else {
           for (int k = 0; k < K; ++k) {
-            zptr[static_cast<size_t>(k) * N_tot + row_dst] = zero_proj[k];
+            zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + row_dst] = zero_proj[k];
           }
         }
       } else {
-        // Zero-materialization online dual-column sparse merge & projection
+        // P1-13 FIX: Per-simulated-cell deterministic RNG keyed ONLY by (seed, m),
+        // completely independent of thread count and OpenMP dynamic scheduling!
+        std::mt19937_64 mrng;
+        bool do_sub = (umi_subsampling < 0.999999);
+        if (do_sub) {
+          mrng.seed(splitmix64_hash(seed_mix ^ static_cast<uint64_t>(m + 1)));
+        }
+
         int64_t ia = hp[a], ea = hp[a + 1];
         int64_t ib = hp[b], eb = hp[b + 1];
         double denom = 0.0;
-        // Pass 1: merge & sum denominator (with optional binomial subsampling)
-        std::vector<std::pair<int32_t, double>> merged_h;
+        double hvg_sub_sum = 0.0;
+        merged_h.clear();
         merged_h.reserve(static_cast<size_t>((ea - ia) + (eb - ib)));
+
         while (ia < ea || ib < eb) {
           int32_t h;
           double val;
@@ -722,32 +828,63 @@ List fast_doublet_pca_cpp(const S4& counts_mat,
             val = hx[static_cast<size_t>(ia)] + hx[static_cast<size_t>(ib)];
             ++ia; ++ib;
           }
-          if (umi_subsampling < 0.999999 && val > 0.0) {
+          if (do_sub && val > 0.0) {
             int iv = static_cast<int>(std::llround(val));
             if (iv > 0) {
               std::binomial_distribution<int> bdist(iv, umi_subsampling);
-              val = static_cast<double>(bdist(trng));
+              val = static_cast<double>(bdist(mrng));
             }
           }
           if (val > 0.0) {
-            double tv = log_transform ? std::log1p(val) : val;
-            denom += tv;
-            merged_h.emplace_back(h, tv);
+            hvg_sub_sum += val;
+            if (ref_scrublet) {
+              merged_h.emplace_back(h, val);
+            } else {
+              // Matches Scanpy automatic sim branch: raw HVG merge -> log1p -> HVG 1e6 norm
+              double tv = log_transform ? std::log1p(val) : val;
+              denom += tv;
+              merged_h.emplace_back(h, tv);
+            }
           }
         }
+
         for (int k = 0; k < K; ++k) proj[k] = zero_proj[k];
-        if (denom > 0.0) {
+        if (ref_scrublet) {
+          double sim_tot = cell_umi[a] + cell_umi[b];
+          if (do_sub) {
+            double non_hvg = std::max(0.0, sim_tot - (hvg_umi[a] + hvg_umi[b]));
+            int non_iv = static_cast<int>(std::llround(non_hvg));
+            double non_sub = 0.0;
+            if (non_iv > 0) {
+              std::binomial_distribution<int> bdist(non_iv, umi_subsampling);
+              non_sub = static_cast<double>(bdist(mrng));
+            }
+            sim_tot = hvg_sub_sum + non_sub;
+          }
+          if (sim_tot > 0.0) {
+            double inv_T = TARGET_SUM / sim_tot;
+            for (const auto& kv : merged_h) {
+              double sc = g_scale[kv.first];
+              if (sc == 0.0) continue;
+              double scaled = kv.second * inv_T;
+              double xv = log_transform ? std::log10(1.0 + scaled) : scaled;
+              double wv = xv * sc;
+              const double* vr = &V_row[static_cast<size_t>(kv.first) * static_cast<size_t>(K)];
+              for (int k = 0; k < K; ++k) proj[k] += wv * vr[k];
+            }
+          }
+        } else if (denom > 0.0) {
           double inv_d = TARGET_SUM / denom;
           for (const auto& kv : merged_h) {
             double sc = g_scale[kv.first];
             if (sc == 0.0) continue;
             double wv = kv.second * inv_d * sc;
-            const double* vr = &V_row[static_cast<size_t>(kv.first) * K];
+            const double* vr = &V_row[static_cast<size_t>(kv.first) * static_cast<size_t>(K)];
             for (int k = 0; k < K; ++k) proj[k] += wv * vr[k];
           }
         }
         for (int k = 0; k < K; ++k) {
-          zptr[static_cast<size_t>(k) * N_tot + row_dst] = proj[k];
+          zptr[static_cast<size_t>(k) * static_cast<size_t>(N_tot) + row_dst] = proj[k];
         }
       }
     }
@@ -786,6 +923,7 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
                             double threshold_in = -1.0,
                             double max_doublet_rate = -1.0,
                             int n_threads = 24) {
+  BlasThreadGuard blas_guard(1);
   int N_q = knn_idx.nrow();
   int K_raw = knn_idx.ncol();
   int N_tot = n_obs + n_sim;
@@ -807,7 +945,6 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
 
   std::vector<double> ld_all(N_q, 0.0);
   std::vector<double> se_all(N_q, 0.0);
-  // Extra features for hybrid classifier
   std::vector<double> f_w_small(mode_hybrid ? N_q : 1, 0.0);
   std::vector<double> f_w_full(mode_hybrid ? N_q : 1, 0.0);
   std::vector<double> f_dratio(mode_hybrid ? N_q : 1, 0.0);
@@ -819,21 +956,21 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
     int n_used = 0;
     int n_sim_nb = 0;
 
-    // Collect valid non-self neighbors
     double w_s_num = 0.0, w_s_den = 0.0;
     double w_f_num = 0.0, w_f_den = 0.0;
     double d_obs_sum = 0.0, d_sim_sum = 0.0;
     int c_obs = 0, c_sim = 0;
     double sigma_s = 1.0, sigma_f = 1.0;
 
-    // First pass for local scale bandwidth if hybrid
     if (mode_hybrid) {
       int u = 0;
       double d_mid_s = 1.0, d_mid_f = 1.0;
       int mid_s = std::max(1, k_small / 2);
       int mid_f = std::max(1, k_adj / 2);
       for (int c = 0; c < K_raw && u < k_adj; ++c) {
-        int nb = idx_ptr[static_cast<size_t>(c) * N_q + i] - 1;
+        int raw_nb = idx_ptr[static_cast<size_t>(c) * N_q + i];
+        if (raw_nb == NA_INTEGER) continue;
+        int nb = raw_nb - 1;
         if (nb == i || nb < 0 || nb >= N_tot) continue;
         double d = dst_ptr[static_cast<size_t>(c) * N_q + i];
         u++;
@@ -848,7 +985,9 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
     double inv_2f2 = 0.5 / (sigma_f * sigma_f);
 
     for (int c = 0; c < K_raw && n_used < k_adj; ++c) {
-      int nb = idx_ptr[static_cast<size_t>(c) * N_q + i] - 1;
+      int raw_nb = idx_ptr[static_cast<size_t>(c) * N_q + i];
+      if (raw_nb == NA_INTEGER) continue;
+      int nb = raw_nb - 1;
       if (nb == i || nb < 0 || nb >= N_tot) continue;
       bool is_s = (nb >= n_obs);
       if (is_s) n_sim_nb++;
@@ -901,10 +1040,10 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
 
   std::vector<double> score_all = ld_all;
   std::vector<double> hybrid_beta(7, 0.0);
+  const bool used_hybrid = (mode_hybrid && n_sim_q >= 20);
 
   // Optional scDblFinder-inspired 2-round iteratively decontaminated IRLS classifier
-  if (mode_hybrid && n_sim_q >= 20) {
-    // Robustly standardize log1p(nFeature) and log1p(nCount) on obs cells
+  if (used_hybrid) {
     bool has_depth = (obs_umi.size() == n_obs && obs_ngenes.size() == n_obs &&
                       sim_umi.size() >= n_sim_q && sim_ngenes.size() >= n_sim_q);
     std::vector<double> z_nf(N_q, 0.0), z_nu(N_q, 0.0);
@@ -934,10 +1073,9 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
       }
     }
 
-    // Build standardized 7-column design matrix X = [1, f1..f6]
     constexpr int P = 7;
     std::vector<double> X(static_cast<size_t>(N_q) * P, 0.0);
-    double mu[6] = {0}, sd[6] = {1, 1, 1, 1, 1, 1};
+    double mu[6] = {0}, sd[6] = {0, 0, 0, 0, 0, 0};
     std::vector<double> f1_raw(N_q);
     for (int i = 0; i < N_q; ++i) {
       double p = std::max(1e-5, std::min(1.0 - 1e-5, ld_all[i]));
@@ -981,6 +1119,9 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
     std::vector<double> beta(P, 0.0);
     beta[1] = 1.0;
 
+    std::vector<std::vector<long double>> t_H(T, std::vector<long double>(P * P, 0.0L));
+    std::vector<std::vector<long double>> t_g(T, std::vector<long double>(P, 0.0L));
+
     for (int round = 0; round < 2; ++round) {
       if (round == 1) {
         double sum_obs_w = 0.0;
@@ -998,8 +1139,10 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
       }
 
       for (int it = 0; it < 10; ++it) {
-        std::vector<std::vector<double>> t_H(T, std::vector<double>(P * P, 0.0));
-        std::vector<std::vector<double>> t_g(T, std::vector<double>(P, 0.0));
+        for (int t = 0; t < T; ++t) {
+          std::fill(t_H[t].begin(), t_H[t].end(), 0.0L);
+          std::fill(t_g[t].begin(), t_g[t].end(), 0.0L);
+        }
 
 #ifdef _OPENMP
         #pragma omp parallel num_threads(T)
@@ -1019,13 +1162,13 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
             double p = 1.0 / (1.0 + std::exp(-eta));
             double y = (i >= n_obs) ? 1.0 : 0.0;
             double sw = sample_w[i];
-            double diff = sw * (y - p);
-            double w = sw * std::max(1e-6, p * (1.0 - p));
+            long double diff = static_cast<long double>(sw * (y - p));
+            long double w = static_cast<long double>(sw * std::max(1e-6, p * (1.0 - p)));
             for (int a = 0; a < P; ++a) {
-              gl[a] += diff * xr[a];
-              double wxa = w * xr[a];
+              gl[a] += diff * static_cast<long double>(xr[a]);
+              long double wxa = w * static_cast<long double>(xr[a]);
               for (int b = a; b < P; ++b) {
-                Hl[a * P + b] += wxa * xr[b];
+                Hl[a * P + b] += wxa * static_cast<long double>(xr[b]);
               }
             }
           }
@@ -1033,15 +1176,16 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
 
         std::vector<double> Hmat(P * P, 0.0), grad(P, 0.0);
         for (int a = 0; a < P; ++a) {
-          double gs = 0.0;
+          long double gs = 0.0L;
           for (int t = 0; t < T; ++t) gs += t_g[t][a];
-          grad[a] = gs - lam[a] * beta[a];
+          grad[a] = static_cast<double>(gs) - lam[a] * beta[a];
           for (int b = a; b < P; ++b) {
-            double hs = 0.0;
+            long double hs = 0.0L;
             for (int t = 0; t < T; ++t) hs += t_H[t][a * P + b];
-            if (a == b) hs += lam[a];
-            Hmat[a * P + b] = hs;
-            Hmat[b * P + a] = hs;
+            double hsd = static_cast<double>(hs);
+            if (a == b) hsd += lam[a];
+            Hmat[a * P + b] = hsd;
+            Hmat[b * P + a] = hsd;
           }
         }
 
@@ -1069,11 +1213,9 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
     }
   }
 
-  // Split obs & sim scores (scores_sim has length n_sim_q)
   std::vector<double> scores_obs(score_all.begin(), score_all.begin() + n_obs);
   std::vector<double> scores_sim(score_all.begin() + n_obs, score_all.end());
 
-  // Determine threshold: user > bimodal valley > expected-rate calibrated fallback
   double thr = 0.25;
   std::string thr_source = "user";
   if (threshold_in > 0.0 && threshold_in < 1.0) {
@@ -1085,11 +1227,8 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
       thr = auto_thr;
       thr_source = "auto_bimodal";
     } else {
-      // Calibrated fallback: find threshold matching detectable expected doublet rate
-      // (avoid scanpy's None crash on unimodal simulated distributions!)
       std::vector<double> sorted_obs = scores_obs;
       std::sort(sorted_obs.begin(), sorted_obs.end());
-      // Conservative target: detectable fraction ~ 0.7 * expected_doublet_rate
       double target_frac = std::max(0.005, std::min(0.25, rho * 0.85));
       int q_idx = static_cast<int>(std::floor((1.0 - target_frac) * static_cast<double>(n_obs)));
       q_idx = std::max(0, std::min(n_obs - 1, q_idx));
@@ -1098,8 +1237,6 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
     }
   }
 
-  // Physical overload guard: prevent catastrophic over-calling on overloaded samples
-  // (only engages if max_doublet_rate > 0 and predicted rate exceeds cap)
   int n_called = 0;
   for (int i = 0; i < n_obs; ++i) if (scores_obs[i] > thr) n_called++;
   double det_rate = static_cast<double>(n_called) / static_cast<double>(n_obs);
@@ -1121,15 +1258,21 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
   double detectable_frac = (n_sim_q > 0) ? (static_cast<double>(n_sim_above) / static_cast<double>(n_sim_q)) : 1.0;
   double overall_rate = (detectable_frac > 1e-6) ? (det_rate / detectable_frac) : det_rate;
 
+  // P1-14 FIX: Never borrow Scrublet SE for Hybrid z_score; return NA_REAL when no valid SE!
   LogicalVector pred_obs(n_obs);
   NumericVector z_obs(n_obs);
   NumericVector err_obs(n_obs);
   NumericVector scrub_obs(n_obs);
   for (int i = 0; i < n_obs; ++i) {
-    pred_obs[i] = (scores_obs[i] > thr);
-    err_obs[i]  = se_all[i];
-    scrub_obs[i]= ld_all[i];
-    z_obs[i]    = (se_all[i] > 1e-12) ? ((scores_obs[i] - thr) / se_all[i]) : 0.0;
+    pred_obs[i]  = (scores_obs[i] > thr);
+    scrub_obs[i] = ld_all[i];
+    if (used_hybrid) {
+      err_obs[i] = NA_REAL;
+      z_obs[i]   = NA_REAL;
+    } else {
+      err_obs[i] = se_all[i];
+      z_obs[i]   = (se_all[i] > 1e-12) ? ((scores_obs[i] - thr) / se_all[i]) : NA_REAL;
+    }
   }
 
   return List::create(
@@ -1151,21 +1294,20 @@ List fast_doublet_score_cpp(const IntegerMatrix& knn_idx,   // (n_obs + n_sim_q)
 }
 
 // ============================================================================
-// 3. FAISS-Inspired IVF-Flat SIMD Exact-KNN Engine (Zero Cache-Miss Graph!)
-//    Replaces pointer-chasing HNSW on 10-50D single-cell PCA manifolds:
-//    - N_tot <= 4000: 100% exact SIMD brute-force (milliseconds!)
-//    - N_tot >  4000: Fast Voronoi k-means bucketing (contiguous float32 layout)
-//      + multi-probe SIMD L2 scan with bounded max-heap (99.3%+ recall, 15-30x
-//      faster than HNSW on high-k doublet searches like k=200!)
+// 3. FAISS-Inspired IVF-Flat SIMD KNN Engine
+//    - Uses difference-squared (qv[d] - xv[d])^2 to avoid float catastrophic
+//      cancellation on large-offset vectors (e.g. 1000 vs 1000.125)
+//    - Deterministic ID tie-breaking + exact double final Euclidean distances
 // ============================================================================
 // [[Rcpp::export]]
 List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R matrix)
                       int n_query,                // query first n_query rows (1..N_tot)
                       int k,                      // number of nearest neighbors
                       int n_centroids = 0,        // 0 = auto ~ sqrt(N)/2
-                      int n_probe = 0,            // 0 = auto (>=14% buckets, min 12)
+                      int n_probe = 0,            // 0 = auto (>=12% buckets, min 16)
                       int n_threads = 24,
                       int seed = 42) {
+  BlasThreadGuard blas_guard(1);
   int N = Z_all.nrow();
   int D = Z_all.ncol();
   if (n_query <= 0 || n_query > N) n_query = N;
@@ -1173,25 +1315,29 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
   if (k > N) k = N;
 
   int T = effective_threads(n_threads);
-  // Pad D to multiple of 8 floats for clean AVX2/AVX-512 SIMD auto-vectorization
   int Dp = ((D + 7) / 8) * 8;
-  std::vector<float> Zf(static_cast<size_t>(N) * Dp, 0.0f);
-  std::vector<float> norm2(N, 0.0f);
+  std::vector<float> Zf(static_cast<size_t>(N) * static_cast<size_t>(Dp), 0.0f);
 
   const double* zptr = Z_all.begin();
 #ifdef _OPENMP
   #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int i = 0; i < N; ++i) {
-    float* dst = &Zf[static_cast<size_t>(i) * Dp];
-    float s = 0.0f;
+    float* dst = &Zf[static_cast<size_t>(i) * static_cast<size_t>(Dp)];
     for (int d = 0; d < D; ++d) {
-      float v = static_cast<float>(zptr[static_cast<size_t>(d) * N + i]);
-      dst[d] = v;
-      s += v * v;
+      dst[d] = static_cast<float>(zptr[static_cast<size_t>(d) * static_cast<size_t>(N) + i]);
     }
-    norm2[i] = s;
   }
+
+  auto exact_l2_double = [&](int a, int b) -> double {
+    double s = 0.0;
+    for (int d = 0; d < D; ++d) {
+      double diff = zptr[static_cast<size_t>(d) * static_cast<size_t>(N) + a] -
+                    zptr[static_cast<size_t>(d) * static_cast<size_t>(N) + b];
+      s += diff * diff;
+    }
+    return std::sqrt(s);
+  };
 
   IntegerMatrix out_idx(n_query, k);
   NumericMatrix out_dist(n_query, k);
@@ -1202,7 +1348,13 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
     float d2;
     int   id;
   };
-  auto heap_cmp = [](const DistId& a, const DistId& b) { return a.d2 < b.d2; }; // max-heap on d2
+  // Deterministic comparator (max-heap pops larger d2, or larger id on exact ties)
+  auto heap_cmp = [](const DistId& a, const DistId& b) {
+    return (a.d2 != b.d2) ? (a.d2 < b.d2) : (a.id < b.id);
+  };
+  auto sort_cmp = [](const DistId& a, const DistId& b) {
+    return (a.d2 != b.d2) ? (a.d2 < b.d2) : (a.id < b.id);
+  };
 
   // Fast Path A: Exact SIMD Brute-Force for small/medium samples (N <= 4000)
   if (N <= 4000) {
@@ -1216,37 +1368,46 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
       #pragma omp for schedule(dynamic, 32)
 #endif
       for (int q = 0; q < n_query; ++q) {
-        const float* qv = &Zf[static_cast<size_t>(q) * Dp];
-        float qn = norm2[q];
+        const float* qv = &Zf[static_cast<size_t>(q) * static_cast<size_t>(Dp)];
         heap.clear();
-        float worst = std::numeric_limits<float>::infinity();
+        DistId worst = {std::numeric_limits<float>::infinity(), std::numeric_limits<int>::max()};
 
         for (int j = 0; j < N; ++j) {
-          const float* xv = &Zf[static_cast<size_t>(j) * Dp];
-          float dot = 0.0f;
+          const float* xv = &Zf[static_cast<size_t>(j) * static_cast<size_t>(Dp)];
+          float d2 = 0.0f;
 #ifdef _OPENMP
-          #pragma omp simd reduction(+:dot)
+          #pragma omp simd reduction(+:d2)
 #endif
-          for (int d = 0; d < Dp; ++d) dot += qv[d] * xv[d];
-          float d2 = qn + norm2[j] - 2.0f * dot;
-          if (d2 < 0.0f) d2 = 0.0f;
+          for (int d = 0; d < Dp; ++d) {
+            float diff = qv[d] - xv[d];
+            d2 += diff * diff;
+          }
+          DistId cand = {d2, j};
           if (static_cast<int>(heap.size()) < k) {
-            heap.push_back({d2, j});
+            heap.push_back(cand);
             if (static_cast<int>(heap.size()) == k) {
               std::make_heap(heap.begin(), heap.end(), heap_cmp);
-              worst = heap[0].d2;
+              worst = heap[0];
             }
-          } else if (d2 < worst) {
+          } else if (sort_cmp(cand, worst)) {
             std::pop_heap(heap.begin(), heap.end(), heap_cmp);
-            heap.back() = {d2, j};
+            heap.back() = cand;
             std::push_heap(heap.begin(), heap.end(), heap_cmp);
-            worst = heap[0].d2;
+            worst = heap[0];
           }
         }
-        std::sort(heap.begin(), heap.end(), [](const DistId& a, const DistId& b) { return a.d2 < b.d2; });
+        // Refine exact double-precision distances & stable sort
+        std::vector<std::pair<double, int>> exact_nb(k);
         for (int c = 0; c < k; ++c) {
-          oi_ptr[static_cast<size_t>(c) * n_query + q] = heap[c].id + 1;
-          od_ptr[static_cast<size_t>(c) * n_query + q] = std::sqrt(static_cast<double>(heap[c].d2));
+          exact_nb[c] = {exact_l2_double(q, heap[c].id), heap[c].id};
+        }
+        std::sort(exact_nb.begin(), exact_nb.end(),
+                  [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                    return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                  });
+        for (int c = 0; c < k; ++c) {
+          oi_ptr[static_cast<size_t>(c) * static_cast<size_t>(n_query) + q] = exact_nb[c].second + 1;
+          od_ptr[static_cast<size_t>(c) * static_cast<size_t>(n_query) + q] = exact_nb[c].first;
         }
       }
     }
@@ -1267,108 +1428,100 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
   }
   P = std::min(C, std::max(1, P));
 
-  // Subsample up to 24,000 points for blazing-fast (<30ms) Lloyd k-means centroids
   int n_sub = std::min(N, std::max(4000, C * 100));
   std::mt19937_64 rng(static_cast<uint64_t>(seed) + 7777ULL);
   std::vector<int> sub_ids(n_sub);
   std::uniform_int_distribution<int> udist(0, N - 1);
   for (int i = 0; i < n_sub; ++i) sub_ids[i] = udist(rng);
 
-  // Initialize C centroids uniformly from subsample
-  std::vector<float> cent(static_cast<size_t>(C) * Dp, 0.0f);
-  std::vector<float> cent_n2(C, 0.0f);
+  std::vector<float> cent(static_cast<size_t>(C) * static_cast<size_t>(Dp), 0.0f);
   for (int c = 0; c < C; ++c) {
-    int id = sub_ids[static_cast<size_t>(c) * n_sub / C];
-    std::memcpy(&cent[static_cast<size_t>(c) * Dp], &Zf[static_cast<size_t>(id) * Dp], Dp * sizeof(float));
-    cent_n2[c] = norm2[id];
+    int id = sub_ids[static_cast<size_t>(c) * static_cast<size_t>(n_sub) / C];
+    std::memcpy(&cent[static_cast<size_t>(c) * static_cast<size_t>(Dp)],
+                &Zf[static_cast<size_t>(id) * static_cast<size_t>(Dp)],
+                static_cast<size_t>(Dp) * sizeof(float));
   }
 
-  // 7 fast Lloyd iterations on subsample
   std::vector<int> sub_assign(n_sub, 0);
   for (int it = 0; it < 7; ++it) {
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(T)
 #endif
     for (int s = 0; s < n_sub; ++s) {
-      const float* xv = &Zf[static_cast<size_t>(sub_ids[s]) * Dp];
+      const float* xv = &Zf[static_cast<size_t>(sub_ids[s]) * static_cast<size_t>(Dp)];
       int best_c = 0;
       float best_v = std::numeric_limits<float>::infinity();
       for (int c = 0; c < C; ++c) {
-        const float* cv = &cent[static_cast<size_t>(c) * Dp];
-        float dot = 0.0f;
+        const float* cv = &cent[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
+        float d2 = 0.0f;
 #ifdef _OPENMP
-        #pragma omp simd reduction(+:dot)
+        #pragma omp simd reduction(+:d2)
 #endif
-        for (int d = 0; d < Dp; ++d) dot += xv[d] * cv[d];
-        float val = cent_n2[c] - 2.0f * dot;
-        if (val < best_v) { best_v = val; best_c = c; }
+        for (int d = 0; d < Dp; ++d) {
+          float diff = xv[d] - cv[d];
+          d2 += diff * diff;
+        }
+        if (d2 < best_v) { best_v = d2; best_c = c; }
       }
       sub_assign[s] = best_c;
     }
-    std::vector<double> c_sum(static_cast<size_t>(C) * Dp, 0.0);
+    std::vector<double> c_sum(static_cast<size_t>(C) * static_cast<size_t>(Dp), 0.0);
     std::vector<int> c_cnt(C, 0);
     for (int s = 0; s < n_sub; ++s) {
       int c = sub_assign[s];
       c_cnt[c]++;
-      const float* xv = &Zf[static_cast<size_t>(sub_ids[s]) * Dp];
-      double* cs = &c_sum[static_cast<size_t>(c) * Dp];
+      const float* xv = &Zf[static_cast<size_t>(sub_ids[s]) * static_cast<size_t>(Dp)];
+      double* cs = &c_sum[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
       for (int d = 0; d < D; ++d) cs[d] += static_cast<double>(xv[d]);
     }
     for (int c = 0; c < C; ++c) {
       if (c_cnt[c] == 0) continue;
       double inv = 1.0 / static_cast<double>(c_cnt[c]);
-      float* cv = &cent[static_cast<size_t>(c) * Dp];
-      const double* cs = &c_sum[static_cast<size_t>(c) * Dp];
-      float n2 = 0.0f;
-      for (int d = 0; d < D; ++d) {
-        float v = static_cast<float>(cs[d] * inv);
-        cv[d] = v;
-        n2 += v * v;
-      }
-      cent_n2[c] = n2;
+      float* cv = &cent[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
+      const double* cs = &c_sum[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
+      for (int d = 0; d < D; ++d) cv[d] = static_cast<float>(cs[d] * inv);
     }
   }
 
-  // Assign ALL N points to nearest centroid in parallel
   std::vector<int> assign(N, 0);
 #ifdef _OPENMP
   #pragma omp parallel for schedule(static) num_threads(T)
 #endif
   for (int i = 0; i < N; ++i) {
-    const float* xv = &Zf[static_cast<size_t>(i) * Dp];
+    const float* xv = &Zf[static_cast<size_t>(i) * static_cast<size_t>(Dp)];
     int best_c = 0;
     float best_v = std::numeric_limits<float>::infinity();
     for (int c = 0; c < C; ++c) {
-      const float* cv = &cent[static_cast<size_t>(c) * Dp];
-      float dot = 0.0f;
+      const float* cv = &cent[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
+      float d2 = 0.0f;
 #ifdef _OPENMP
-      #pragma omp simd reduction(+:dot)
+      #pragma omp simd reduction(+:d2)
 #endif
-      for (int d = 0; d < Dp; ++d) dot += xv[d] * cv[d];
-      float val = cent_n2[c] - 2.0f * dot;
-      if (val < best_v) { best_v = val; best_c = c; }
+      for (int d = 0; d < Dp; ++d) {
+        float diff = xv[d] - cv[d];
+        d2 += diff * diff;
+      }
+      if (d2 < best_v) { best_v = d2; best_c = c; }
     }
     assign[i] = best_c;
   }
 
-  // Build contiguous memory-reordered IVF buckets (0 cache-miss linear scan!)
   std::vector<int> buck_off(C + 1, 0);
   for (int i = 0; i < N; ++i) buck_off[assign[i] + 1]++;
   for (int c = 0; c < C; ++c) buck_off[c + 1] += buck_off[c];
 
   std::vector<int>   buck_ids(N);
-  std::vector<float> buck_Z(static_cast<size_t>(N) * Dp);
-  std::vector<float> buck_n2(N);
+  std::vector<float> buck_Z(static_cast<size_t>(N) * static_cast<size_t>(Dp));
   std::vector<int>   cursor = buck_off;
 
   for (int i = 0; i < N; ++i) {
     int pos = cursor[assign[i]]++;
     buck_ids[pos] = i;
-    buck_n2[pos]  = norm2[i];
-    std::memcpy(&buck_Z[static_cast<size_t>(pos) * Dp], &Zf[static_cast<size_t>(i) * Dp], Dp * sizeof(float));
+    std::memcpy(&buck_Z[static_cast<size_t>(pos) * static_cast<size_t>(Dp)],
+                &Zf[static_cast<size_t>(i) * static_cast<size_t>(Dp)],
+                static_cast<size_t>(Dp) * sizeof(float));
   }
 
-  // Minimum candidates scanned per query guarantees >99% recall even for sparse/outlier buckets
   int min_cands = std::min(N, std::max(k * 18, 3500));
 
 #ifdef _OPENMP
@@ -1378,20 +1531,21 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
     std::vector<DistId> c_order(C);
     std::vector<DistId> heap;
     heap.reserve(k + 1);
+    std::vector<std::pair<double, int>> exact_nb(k);
 
-    auto push_cand = [&](float d2, int id, float& worst) {
-      if (d2 < 0.0f) d2 = 0.0f;
+    auto push_cand = [&](float d2, int id, DistId& worst) {
+      DistId cand = {d2, id};
       if (static_cast<int>(heap.size()) < k) {
-        heap.push_back({d2, id});
+        heap.push_back(cand);
         if (static_cast<int>(heap.size()) == k) {
           std::make_heap(heap.begin(), heap.end(), heap_cmp);
-          worst = heap[0].d2;
+          worst = heap[0];
         }
-      } else if (d2 < worst) {
+      } else if (sort_cmp(cand, worst)) {
         std::pop_heap(heap.begin(), heap.end(), heap_cmp);
-        heap.back() = {d2, id};
+        heap.back() = cand;
         std::push_heap(heap.begin(), heap.end(), heap_cmp);
-        worst = heap[0].d2;
+        worst = heap[0];
       }
     };
 
@@ -1399,24 +1553,24 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
     #pragma omp for schedule(dynamic, 64)
 #endif
     for (int q = 0; q < n_query; ++q) {
-      const float* qv = &Zf[static_cast<size_t>(q) * Dp];
-      float qn = norm2[q];
+      const float* qv = &Zf[static_cast<size_t>(q) * static_cast<size_t>(Dp)];
 
-      // 1. Score all C centroids
       for (int c = 0; c < C; ++c) {
-        const float* cv = &cent[static_cast<size_t>(c) * Dp];
-        float dot = 0.0f;
+        const float* cv = &cent[static_cast<size_t>(c) * static_cast<size_t>(Dp)];
+        float d2 = 0.0f;
 #ifdef _OPENMP
-        #pragma omp simd reduction(+:dot)
+        #pragma omp simd reduction(+:d2)
 #endif
-        for (int d = 0; d < Dp; ++d) dot += qv[d] * cv[d];
-        c_order[c] = {cent_n2[c] - 2.0f * dot, c};
+        for (int d = 0; d < Dp; ++d) {
+          float diff = qv[d] - cv[d];
+          d2 += diff * diff;
+        }
+        c_order[c] = {d2, c};
       }
-      std::sort(c_order.begin(), c_order.end(), [](const DistId& a, const DistId& b) { return a.d2 < b.d2; });
+      std::sort(c_order.begin(), c_order.end(), sort_cmp);
 
-      // 2. 4-way register-blocked SIMD linear scan over contiguous Voronoi buckets
       heap.clear();
-      float worst = std::numeric_limits<float>::infinity();
+      DistId worst = {std::numeric_limits<float>::infinity(), std::numeric_limits<int>::max()};
       int scanned = 0;
 
       for (int pb = 0; pb < C; ++pb) {
@@ -1428,46 +1582,50 @@ List fast_ivf_knn_cpp(const NumericMatrix& Z_all, // N_tot x D (column-major R m
 
         int pos = s;
         for (; pos + 3 < e; pos += 4) {
-          const float* x0 = &buck_Z[static_cast<size_t>(pos)     * Dp];
-          const float* x1 = &buck_Z[static_cast<size_t>(pos + 1) * Dp];
-          const float* x2 = &buck_Z[static_cast<size_t>(pos + 2) * Dp];
-          const float* x3 = &buck_Z[static_cast<size_t>(pos + 3) * Dp];
-          float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+          const float* x0 = &buck_Z[static_cast<size_t>(pos)     * static_cast<size_t>(Dp)];
+          const float* x1 = &buck_Z[static_cast<size_t>(pos + 1) * static_cast<size_t>(Dp)];
+          const float* x2 = &buck_Z[static_cast<size_t>(pos + 2) * static_cast<size_t>(Dp)];
+          const float* x3 = &buck_Z[static_cast<size_t>(pos + 3) * static_cast<size_t>(Dp)];
+          float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #ifdef _OPENMP
-          #pragma omp simd reduction(+:dot0,dot1,dot2,dot3)
+          #pragma omp simd reduction(+:d0,d1,d2,d3)
 #endif
           for (int d = 0; d < Dp; ++d) {
             float qd = qv[d];
-            dot0 += qd * x0[d];
-            dot1 += qd * x1[d];
-            dot2 += qd * x2[d];
-            dot3 += qd * x3[d];
+            float df0 = qd - x0[d]; d0 += df0 * df0;
+            float df1 = qd - x1[d]; d1 += df1 * df1;
+            float df2 = qd - x2[d]; d2 += df2 * df2;
+            float df3 = qd - x3[d]; d3 += df3 * df3;
           }
-          float d0 = qn + buck_n2[pos]     - 2.0f * dot0;
-          float d1 = qn + buck_n2[pos + 1] - 2.0f * dot1;
-          float d2 = qn + buck_n2[pos + 2] - 2.0f * dot2;
-          float d3 = qn + buck_n2[pos + 3] - 2.0f * dot3;
-          if (d0 < worst || static_cast<int>(heap.size()) < k) push_cand(d0, buck_ids[pos],     worst);
-          if (d1 < worst || static_cast<int>(heap.size()) < k) push_cand(d1, buck_ids[pos + 1], worst);
-          if (d2 < worst || static_cast<int>(heap.size()) < k) push_cand(d2, buck_ids[pos + 2], worst);
-          if (d3 < worst || static_cast<int>(heap.size()) < k) push_cand(d3, buck_ids[pos + 3], worst);
+          if (d0 <= worst.d2 || static_cast<int>(heap.size()) < k) push_cand(d0, buck_ids[pos],     worst);
+          if (d1 <= worst.d2 || static_cast<int>(heap.size()) < k) push_cand(d1, buck_ids[pos + 1], worst);
+          if (d2 <= worst.d2 || static_cast<int>(heap.size()) < k) push_cand(d2, buck_ids[pos + 2], worst);
+          if (d3 <= worst.d2 || static_cast<int>(heap.size()) < k) push_cand(d3, buck_ids[pos + 3], worst);
         }
         for (; pos < e; ++pos) {
-          const float* xv = &buck_Z[static_cast<size_t>(pos) * Dp];
-          float dot = 0.0f;
+          const float* xv = &buck_Z[static_cast<size_t>(pos) * static_cast<size_t>(Dp)];
+          float d2 = 0.0f;
 #ifdef _OPENMP
-          #pragma omp simd reduction(+:dot)
+          #pragma omp simd reduction(+:d2)
 #endif
-          for (int d = 0; d < Dp; ++d) dot += qv[d] * xv[d];
-          float d2 = qn + buck_n2[pos] - 2.0f * dot;
-          if (d2 < worst || static_cast<int>(heap.size()) < k) push_cand(d2, buck_ids[pos], worst);
+          for (int d = 0; d < Dp; ++d) {
+            float diff = qv[d] - xv[d];
+            d2 += diff * diff;
+          }
+          if (d2 <= worst.d2 || static_cast<int>(heap.size()) < k) push_cand(d2, buck_ids[pos], worst);
         }
       }
 
-      std::sort(heap.begin(), heap.end(), [](const DistId& a, const DistId& b) { return a.d2 < b.d2; });
       for (int c = 0; c < k; ++c) {
-        oi_ptr[static_cast<size_t>(c) * n_query + q] = heap[c].id + 1;
-        od_ptr[static_cast<size_t>(c) * n_query + q] = std::sqrt(static_cast<double>(heap[c].d2));
+        exact_nb[c] = {exact_l2_double(q, heap[c].id), heap[c].id};
+      }
+      std::sort(exact_nb.begin(), exact_nb.end(),
+                [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                  return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                });
+      for (int c = 0; c < k; ++c) {
+        oi_ptr[static_cast<size_t>(c) * static_cast<size_t>(n_query) + q] = exact_nb[c].second + 1;
+        od_ptr[static_cast<size_t>(c) * static_cast<size_t>(n_query) + q] = exact_nb[c].first;
       }
     }
   }

@@ -1,7 +1,48 @@
 # Internal helpers for 3-tier verified .fscr sidecar cache resolution & atomic writes
-#   Tier L1: /dev/shm/FastSC_cache/<basename>_<hash12>.fscr (Linux RAM disk, 14+ GB/s, never cold!)
-#   Tier L2: <cache_dir>/<basename>_<hash12>.fscr           (local user cache, e.g. ~/.cache/FastSC)
-#   Tier L3: <file>.fscr                                    (shared sibling beside portable .rds)
+#   Tier L1: /dev/shm/FastSC_cache_<user>/<basename>_<hash12>.fscr (or shared when fastsc.shared_cache = TRUE)
+#   Tier L2: <cache_dir>/<basename>_<hash12>.fscr                  (local user cache, e.g. ~/.cache/FastSC)
+#   Tier L3: <file>.fscr                                           (sibling beside portable .rds)
+.fastsc_shared_cache_enabled <- function() {
+  isTRUE(getOption("fastsc.shared_cache", FALSE))
+}
+
+.fastsc_unique_tmp <- function(target_file) {
+  out_dir <- dirname(target_file)
+  base_nm <- basename(target_file)
+  if (nchar(base_nm, type = "bytes") > 140L) {
+    base_nm <- paste0("fsc_", substr(fast_path_hash_cpp(base_nm), 1L, 12L))
+  }
+  host <- tryCatch(Sys.info()[["nodename"]], error = function(e) "")
+  host_tag <- if (is.character(host) && length(host) == 1L && nzchar(host)) {
+    substr(fast_path_hash_cpp(host), 1L, 8L)
+  } else {
+    "local"
+  }
+  # Uses R's native tempfile() in the SAME directory: unique high-entropy suffix,
+  # same filesystem for atomic rename, and does NOT perturb .Random.seed!
+  tempfile(
+    pattern = paste0(".", base_nm, ".tmp.", host_tag, ".", Sys.getpid(), "."),
+    tmpdir  = out_dir
+  )
+}
+
+.fastsc_atomic_replace <- function(tmp_file, target_file) {
+  ok <- isTRUE(file.rename(tmp_file, target_file))
+  if (!ok || !file.exists(target_file)) {
+    if (file.exists(tmp_file)) unlink(tmp_file)
+    stop("Failed to atomically publish file (original target preserved): ", target_file)
+  }
+  invisible(TRUE)
+}
+
+.fastsc_save_base_atomic <- function(object, file, compress) {
+  tmp_out <- .fastsc_unique_tmp(file)
+  on.exit(if (file.exists(tmp_out)) unlink(tmp_out), add = TRUE)
+  base::saveRDS(object, tmp_out, compress = compress)
+  .fastsc_atomic_replace(tmp_out, file)
+  invisible(file)
+}
+
 .fastsc_resolve_cache_paths <- function(file, cache_dir = NULL) {
   norm_f <- tryCatch(
     normalizePath(file, winslash = "/", mustWork = TRUE),
@@ -11,7 +52,16 @@
   h12 <- substr(fast_path_hash_cpp(norm_f), 1L, 12L)
   key_name <- paste0(basename(file), "_", h12, ".fscr")
 
-  shm_dir <- getOption("fastsc.shm_cache_dir", "/dev/shm/FastSC_cache")
+  shared_mode <- .fastsc_shared_cache_enabled()
+  default_shm_dir <- if (shared_mode) {
+    "/dev/shm/FastSC_cache"
+  } else {
+    usr <- tryCatch(Sys.info()[["user"]], error = function(e) "")
+    if (!is.character(usr) || length(usr) != 1L || !nzchar(usr)) usr <- as.character(Sys.getpid())
+    usr_safe <- gsub("[^A-Za-z0-9._-]", "_", usr)
+    file.path("/dev/shm", paste0("FastSC_cache_", usr_safe))
+  }
+  shm_dir <- getOption("fastsc.shm_cache_dir", default_shm_dir)
   shm_cache <- if (identical(.Platform$OS.type, "unix") &&
                    !is.null(shm_dir) && nzchar(shm_dir) &&
                    dir.exists("/dev/shm")) {
@@ -37,12 +87,38 @@
   )
 }
 
-.fastsc_shm_can_store <- function(est_bytes, min_free_gb = 32.0) {
+.fastsc_shm_can_store <- function(est_bytes, shm_dir = "/dev/shm", min_free_gb = 32.0) {
   if (!identical(.Platform$OS.type, "unix") || !dir.exists("/dev/shm")) return(FALSE)
-  avail <- fast_fs_avail_bytes_cpp("/dev/shm")
+  probe_dir <- if (is.character(shm_dir) && length(shm_dir) == 1L && nzchar(shm_dir)) shm_dir else "/dev/shm"
+  while (!dir.exists(probe_dir)) {
+    parent <- dirname(probe_dir)
+    if (identical(parent, probe_dir)) {
+      probe_dir <- "/dev/shm"
+      break
+    }
+    probe_dir <- parent
+  }
+  avail <- fast_fs_avail_bytes_cpp(probe_dir)
   if (!is.finite(avail) || avail <= 0) return(FALSE)
   min_keep <- min_free_gb * 1073741824.0
   (avail - as.numeric(est_bytes)) >= min_keep
+}
+
+.fastsc_ensure_cache_dir <- function(out_dir, is_cache_dir = TRUE, shared_shm = FALSE) {
+  if (!dir.exists(out_dir)) {
+    shared <- .fastsc_shared_cache_enabled()
+    dir_mode <- if (!is_cache_dir) {
+      "0755"
+    } else if (shared) {
+      if (isTRUE(shared_shm)) "1777" else "0755"
+    } else {
+      "0700"
+    }
+    dir.create(out_dir, recursive = TRUE, showWarnings = FALSE, mode = dir_mode)
+    if (is_cache_dir && identical(.Platform$OS.type, "unix")) {
+      try(Sys.chmod(out_dir, mode = dir_mode, use_umask = FALSE), silent = TRUE)
+    }
+  }
 }
 
 .fastsc_write_sidecar_atomic <- function(object,
@@ -53,64 +129,45 @@
                                          slab_min_bytes = 1048576,
                                          show_progress = FALSE,
                                          prog_label = "cache(FSCR)",
-                                         shared_dir_mode = FALSE) {
+                                         shared_dir_mode = FALSE,
+                                         is_cache_dir = TRUE,
+                                         expected_src_fp = "") {
   out_dir <- dirname(target_fscr)
-  if (!dir.exists(out_dir)) {
-    dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-    if (isTRUE(shared_dir_mode) && identical(.Platform$OS.type, "unix")) {
-      try(Sys.chmod(out_dir, mode = "1777", use_umask = FALSE), silent = TRUE)
-    }
-  }
-  tmp_fscr <- paste0(target_fscr, ".tmp.", Sys.getpid())
+  .fastsc_ensure_cache_dir(out_dir, is_cache_dir = is_cache_dir, shared_shm = shared_dir_mode)
+  tmp_fscr <- .fastsc_unique_tmp(target_fscr)
   on.exit(if (file.exists(tmp_fscr)) unlink(tmp_fscr), add = TRUE)
   res <- fast_save_fscr_cpp(
-    obj            = object,
-    file           = tmp_fscr,
-    level          = as.integer(level),
-    n_threads      = as.integer(threads),
-    slab_min_bytes = as.numeric(slab_min_bytes),
-    meta_src_file  = src_file,
-    show_progress  = isTRUE(show_progress),
-    prog_label     = prog_label
+    obj             = object,
+    file            = tmp_fscr,
+    level           = as.integer(level),
+    n_threads       = as.integer(threads),
+    slab_min_bytes  = as.numeric(slab_min_bytes),
+    meta_src_file   = src_file,
+    show_progress   = isTRUE(show_progress),
+    prog_label      = prog_label,
+    expected_src_fp = as.character(expected_src_fp)[1L]
   )
   if (identical(.Platform$OS.type, "unix")) {
-    try(Sys.chmod(tmp_fscr, mode = "0644", use_umask = FALSE), silent = TRUE)
+    fmode <- if (.fastsc_shared_cache_enabled()) "0644" else "0600"
+    try(Sys.chmod(tmp_fscr, mode = fmode, use_umask = FALSE), silent = TRUE)
   }
-  ok <- file.rename(tmp_fscr, target_fscr)
-  if (!isTRUE(ok)) {
-    ok <- file.copy(tmp_fscr, target_fscr, overwrite = TRUE)
-    unlink(tmp_fscr)
-  }
-  if (!isTRUE(ok) || !file.exists(target_fscr)) {
-    stop("Failed to finalize sidecar cache file: ", target_fscr)
-  }
+  .fastsc_atomic_replace(tmp_fscr, target_fscr)
   res$file <- target_fscr
   invisible(res)
 }
 
-.fastsc_copy_sidecar_atomic <- function(src_fscr, target_fscr, shared_dir_mode = FALSE) {
+.fastsc_copy_sidecar_atomic <- function(src_fscr, target_fscr, shared_dir_mode = FALSE, is_cache_dir = TRUE) {
   out_dir <- dirname(target_fscr)
-  if (!dir.exists(out_dir)) {
-    dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-    if (isTRUE(shared_dir_mode) && identical(.Platform$OS.type, "unix")) {
-      try(Sys.chmod(out_dir, mode = "1777", use_umask = FALSE), silent = TRUE)
-    }
-  }
-  tmp_fscr <- paste0(target_fscr, ".tmp.", Sys.getpid())
+  .fastsc_ensure_cache_dir(out_dir, is_cache_dir = is_cache_dir, shared_shm = shared_dir_mode)
+  tmp_fscr <- .fastsc_unique_tmp(target_fscr)
   on.exit(if (file.exists(tmp_fscr)) unlink(tmp_fscr), add = TRUE)
   ok <- file.copy(src_fscr, tmp_fscr, overwrite = TRUE)
   if (!isTRUE(ok)) stop("Failed to copy verified sidecar to: ", target_fscr)
   if (identical(.Platform$OS.type, "unix")) {
-    try(Sys.chmod(tmp_fscr, mode = "0644", use_umask = FALSE), silent = TRUE)
+    fmode <- if (.fastsc_shared_cache_enabled()) "0644" else "0600"
+    try(Sys.chmod(tmp_fscr, mode = fmode, use_umask = FALSE), silent = TRUE)
   }
-  ok2 <- file.rename(tmp_fscr, target_fscr)
-  if (!isTRUE(ok2)) {
-    ok2 <- file.copy(tmp_fscr, target_fscr, overwrite = TRUE)
-    unlink(tmp_fscr)
-  }
-  if (!isTRUE(ok2) || !file.exists(target_fscr)) {
-    stop("Failed to finalize copied sidecar: ", target_fscr)
-  }
+  .fastsc_atomic_replace(tmp_fscr, target_fscr)
   invisible(target_fscr)
 }
 
@@ -237,11 +294,11 @@ fast_saveRDS <- function(object,
         }
       }
       if (!wrote_pipe) {
-        base::saveRDS(object, file, compress = "gzip")
+        .fastsc_save_base_atomic(object, file, compress = "gzip")
       }
     }
   } else if (identical(format, "rds")) {
-    base::saveRDS(object, file, compress = FALSE)
+    .fastsc_save_base_atomic(object, file, compress = FALSE)
   } else {
     zstd_bin <- unname(Sys.which("zstd"))
     has_zstd <- nzchar(zstd_bin) && file.exists(zstd_bin)
@@ -257,33 +314,46 @@ fast_saveRDS <- function(object,
       )
     } else if (has_zstd) {
       tmp_raw <- tempfile(fileext = ".rds")
-      on.exit(unlink(tmp_raw), add = TRUE)
+      tmp_out <- .fastsc_unique_tmp(file)
+      on.exit({
+        if (file.exists(tmp_raw)) unlink(tmp_raw)
+        if (file.exists(tmp_out)) unlink(tmp_out)
+      }, add = TRUE)
       base::saveRDS(object, tmp_raw, compress = FALSE)
       rc <- suppressWarnings(system2(
         zstd_bin,
         args = c(paste0("-T", as.integer(threads)), paste0("-", as.integer(level)),
-                 "-f", shQuote(tmp_raw), "-o", shQuote(file)),
+                 "-f", shQuote(tmp_raw), "-o", shQuote(tmp_out)),
         stdout = FALSE, stderr = FALSE
       ))
-      if (!identical(as.integer(rc), 0L) || !file.exists(file)) {
-        file.copy(tmp_raw, file, overwrite = TRUE)
+      if (!identical(as.integer(rc), 0L) || !file.exists(tmp_out)) {
+        if (file.exists(tmp_out)) unlink(tmp_out)
+        copied <- isTRUE(file.copy(tmp_raw, tmp_out, overwrite = TRUE))
+        if (!copied || !file.exists(tmp_out)) {
+          stop("zstd compression failed (status = ", rc, ") and uncompressed fallback copy failed for: ", file)
+        }
+        warning("zstd exited with status ", rc, "; saved uncompressed RDS atomically to: ", file, call. = FALSE)
       }
+      .fastsc_atomic_replace(tmp_out, file)
     } else {
-      base::saveRDS(object, file, compress = FALSE)
+      .fastsc_save_base_atomic(object, file, compress = FALSE)
     }
   }
 
   if (isTRUE(sidecar_cache) && file.exists(file)) {
+    fp_saved <- fast_file_fingerprint_cpp(file)
     tryCatch(
       .fastsc_write_sidecar_atomic(
-        object         = object,
-        src_file       = file,
-        target_fscr    = paste0(file, ".fscr"),
-        threads        = threads,
-        level          = max(3L, min(9L, as.integer(level))),
-        slab_min_bytes = slab_min_bytes,
-        show_progress  = show_prog,
-        prog_label     = "saveRDS(sidecar)"
+        object          = object,
+        src_file        = file,
+        target_fscr     = paste0(file, ".fscr"),
+        threads         = threads,
+        level           = max(3L, min(9L, as.integer(level))),
+        slab_min_bytes  = slab_min_bytes,
+        show_progress   = show_prog,
+        prog_label      = "saveRDS(sidecar)",
+        is_cache_dir    = FALSE,
+        expected_src_fp = fp_saved
       ),
       error = function(e) {
         warning("Portable RDS saved, but sidecar cache write failed: ", conditionMessage(e), call. = FALSE)
@@ -393,6 +463,9 @@ fast_readRDS <- function(file,
   }
 
   # 3. Decode source .rds via direct C++ pipe stream (or base fallback)
+  # Capture pre-read source fingerprint when cache = "build" to prevent TOCTOU cache poisoning
+  fp_before_read <- if (identical(cache_mode, "build")) fast_file_fingerprint_cpp(file) else ""
+
   obj <- NULL
   decoded <- FALSE
 
@@ -458,39 +531,47 @@ fast_readRDS <- function(file,
 
   # 4. Optional auto-build verified sidecar cache after reading large portable .rds
   if (identical(cache_mode, "build")) {
-    fsize <- tryCatch(as.numeric(file.info(file)$size), error = function(e) 0)
-    if (is.finite(fsize) && fsize >= as.numeric(cache_min_bytes)) {
-      if (is.null(paths_c)) paths_c <- .fastsc_resolve_cache_paths(file, cache_dir = cache_dir)
-      can_write_sib <- is.null(cache_dir) && identical(unname(file.access(dirname(file), 2L)), 0L)
-      target_fscr <- if (can_write_sib) paths_c$sibling else paths_c$user_cache
-      if (nzchar(target_fscr)) {
-        tryCatch(
-          .fastsc_write_sidecar_atomic(
-            object        = obj,
-            src_file      = file,
-            target_fscr   = target_fscr,
-            threads       = threads,
-            level         = 5L,
-            show_progress = show_prog,
-            prog_label    = "cache(build)"
-          ),
-          error = function(e) {
-            if (identical(target_fscr, paths_c$sibling) && nzchar(paths_c$user_cache)) {
-              tryCatch(
-                .fastsc_write_sidecar_atomic(
-                  object        = obj,
-                  src_file      = file,
-                  target_fscr   = paths_c$user_cache,
-                  threads       = threads,
-                  level         = 5L,
-                  show_progress = show_prog,
-                  prog_label    = "cache(build)"
-                ),
-                error = function(e2) NULL
-              )
+    fp_after_read <- fast_file_fingerprint_cpp(file)
+    if (nzchar(fp_before_read) && identical(fp_before_read, fp_after_read)) {
+      fsize <- tryCatch(as.numeric(file.info(file)$size), error = function(e) 0)
+      if (is.finite(fsize) && fsize >= as.numeric(cache_min_bytes)) {
+        if (is.null(paths_c)) paths_c <- .fastsc_resolve_cache_paths(file, cache_dir = cache_dir)
+        can_write_sib <- is.null(cache_dir) && identical(unname(file.access(dirname(file), 2L)), 0L)
+        target_fscr <- if (can_write_sib) paths_c$sibling else paths_c$user_cache
+        is_cdir <- !identical(target_fscr, paths_c$sibling)
+        if (nzchar(target_fscr)) {
+          tryCatch(
+            .fastsc_write_sidecar_atomic(
+              object          = obj,
+              src_file        = file,
+              target_fscr     = target_fscr,
+              threads         = threads,
+              level           = 5L,
+              show_progress   = show_prog,
+              prog_label      = "cache(build)",
+              is_cache_dir    = is_cdir,
+              expected_src_fp = fp_before_read
+            ),
+            error = function(e) {
+              if (identical(target_fscr, paths_c$sibling) && nzchar(paths_c$user_cache)) {
+                tryCatch(
+                  .fastsc_write_sidecar_atomic(
+                    object          = obj,
+                    src_file        = file,
+                    target_fscr     = paths_c$user_cache,
+                    threads         = threads,
+                    level           = 5L,
+                    show_progress   = show_prog,
+                    prog_label      = "cache(build)",
+                    is_cache_dir    = TRUE,
+                    expected_src_fp = fp_before_read
+                  ),
+                  error = function(e2) NULL
+                )
+              }
             }
-          }
-        )
+          )
+        }
       }
     }
   }
@@ -563,7 +644,15 @@ fastsc_build_cache <- function(files,
     want_shm <- location %in% c("shm", "both")
     sib_writable <- identical(unname(file.access(dirname(f), 2L)), 0L)
     sib_target <- if (want_sib && sib_writable) pc$sibling else if (identical(location, "cache_dir") || want_sib) pc$user_cache else ""
-    shm_ok <- want_shm && nzchar(pc$shm_cache) && .fastsc_shm_can_store(src_sz * 0.8, min_free_gb = shm_min_free_gb)
+
+    sib_existing_valid <- file.exists(pc$sibling) && isTRUE(fast_fscr_verify_meta_cpp(pc$sibling, f))
+    est_shm_bytes <- if (sib_existing_valid) {
+      as.numeric(file.info(pc$sibling)$size)
+    } else {
+      max(src_sz * 1.2, src_sz + 1048576)
+    }
+    shm_ok <- want_shm && nzchar(pc$shm_cache) &&
+      .fastsc_shm_can_store(est_shm_bytes, shm_dir = pc$shm_dir, min_free_gb = shm_min_free_gb)
     if (want_shm && !shm_ok) {
       warning("Skipping /dev/shm cache for '", basename(f),
               "' (insufficient /dev/shm headroom < ", shm_min_free_gb, " GiB or non-Linux).", call. = FALSE)
@@ -588,8 +677,8 @@ fastsc_build_cache <- function(files,
         next
       }
       # Fast path: verified sibling already exists -> stage to /dev/shm via direct copy (no re-compression!)
-      if (shm_ok && !shm_valid && file.exists(pc$sibling) && isTRUE(fast_fscr_verify_meta_cpp(pc$sibling, f))) {
-        .fastsc_copy_sidecar_atomic(pc$sibling, pc$shm_cache, shared_dir_mode = TRUE)
+      if (shm_ok && !shm_valid && sib_existing_valid && isTRUE(fast_fscr_verify_meta_cpp(pc$sibling, f))) {
+        .fastsc_copy_sidecar_atomic(pc$sibling, pc$shm_cache, shared_dir_mode = TRUE, is_cache_dir = TRUE)
         rows[[i]] <- data.frame(
           source = f, cache = pc$shm_cache, status = "staged_shm",
           source_mb = round(src_sz / 1048576, 2),
@@ -600,23 +689,49 @@ fastsc_build_cache <- function(files,
       }
     }
 
+    # Capture source fingerprint BEFORE and AFTER reading to prevent TOCTOU cache poisoning
+    fp_before <- fast_file_fingerprint_cpp(f)
     obj <- fast_readRDS(f, threads = threads, cache = "never", progress = show_prog)
+    fp_after <- fast_file_fingerprint_cpp(f)
+    if (!nzchar(fp_before) || !identical(fp_before, fp_after)) {
+      rm(obj); gc(FALSE)
+      warning("Source file '", basename(f),
+              "' changed while reading; aborting sidecar cache build to prevent stale cache.", call. = FALSE)
+      rows[[i]] <- data.frame(
+        source = f, cache = NA_character_, status = "source_changed_skipped",
+        source_mb = round(src_sz / 1048576, 2),
+        cache_mb  = NA_real_,
+        sec = round(proc.time()[3] - t0, 2), stringsAsFactors = FALSE
+      )
+      next
+    }
+
     built_path <- ""
     if (nzchar(sib_target)) {
+      is_sib_cdir <- !identical(sib_target, pc$sibling)
       .fastsc_write_sidecar_atomic(
-        object        = obj,
-        src_file      = f,
-        target_fscr   = sib_target,
-        threads       = threads,
-        level         = as.integer(level),
-        show_progress = show_prog,
-        prog_label    = sprintf("cache(%d/%d)", i, length(files))
+        object          = obj,
+        src_file        = f,
+        target_fscr     = sib_target,
+        threads         = threads,
+        level           = as.integer(level),
+        show_progress   = show_prog,
+        prog_label      = sprintf("cache(%d/%d)", i, length(files)),
+        is_cache_dir    = is_sib_cdir,
+        expected_src_fp = fp_before
       )
       built_path <- sib_target
     }
     if (shm_ok) {
       if (nzchar(built_path) && file.exists(built_path)) {
-        .fastsc_copy_sidecar_atomic(built_path, pc$shm_cache, shared_dir_mode = TRUE)
+        if (.fastsc_shm_can_store(as.numeric(file.info(built_path)$size),
+                                  shm_dir = pc$shm_dir, min_free_gb = shm_min_free_gb)) {
+          .fastsc_copy_sidecar_atomic(built_path, pc$shm_cache, shared_dir_mode = TRUE, is_cache_dir = TRUE)
+          built_path <- pc$shm_cache
+        } else {
+          warning("Skipping /dev/shm copy for '", basename(f),
+                  "' (actual cache size exceeds /dev/shm headroom).", call. = FALSE)
+        }
       } else {
         .fastsc_write_sidecar_atomic(
           object          = obj,
@@ -626,10 +741,12 @@ fastsc_build_cache <- function(files,
           level           = as.integer(level),
           show_progress   = show_prog,
           prog_label      = sprintf("shm(%d/%d)", i, length(files)),
-          shared_dir_mode = TRUE
+          shared_dir_mode = TRUE,
+          is_cache_dir    = TRUE,
+          expected_src_fp = fp_before
         )
+        built_path <- pc$shm_cache
       }
-      built_path <- pc$shm_cache
     }
     rm(obj); gc(FALSE)
     rows[[i]] <- data.frame(

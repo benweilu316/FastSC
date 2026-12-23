@@ -144,22 +144,34 @@ if [ "$DECOMP_CMD" = "auto" ]; then
 fi
 read -r -a DECOMP_ARR <<< "$DECOMP_CMD"
 
-# 3. Load-aware adaptive thread count (respects shared workloads)
+# 3. Load-aware adaptive thread count (respects shared workloads & small quotas)
 if [ "$THREADS" = "auto" ]; then
   NCORES=$(nproc 2>/dev/null || echo 16)
   LOAD1=$(awk '{printf "%d", int($1 + 0.5)}' /proc/loadavg 2>/dev/null || echo 0)
   CAP=$(( NCORES * 85 / 100 ))
+  [ "$CAP" -lt 1 ] && CAP=1
   AVAIL=$(( NCORES - LOAD1 - 4 ))
   THREADS=$(( AVAIL < CAP ? AVAIL : CAP ))
-  [ "$THREADS" -lt 8 ] && THREADS=8
+  MIN_T=$(( NCORES < 8 ? NCORES : 8 ))
+  [ "$THREADS" -lt "$MIN_T" ] && THREADS="$MIN_T"
   [ "$THREADS" -gt 40 ] && THREADS=40
 fi
 
-# 4. Handle gzipped whitelist transparently (STARsolo requires plain text whitelist)
+# 4. High-speed --outTmpDir (SSD > /dev/shm > OUT_DIR)
+FAST_TMP_ROOT="$OUT_DIR"
+if [ -x "$SHM_HELPER" ]; then
+  FAST_TMP_ROOT=$("$SHM_HELPER" detect-fast-tmp 20 "$MIN_FREE_RAM_GB" "$OUT_DIR")
+fi
+STAR_TMP="${FAST_TMP_ROOT}/fastsc_startmp_${SAMPLE_ID}_$$"
+rm -rf "$STAR_TMP"
+
+# 5. Handle gzipped whitelist transparently (STARsolo requires plain text whitelist)
 WL_USE="$WHITELIST"
 WL_TMP=""
 if [[ "$WHITELIST" == *.gz ]]; then
-  WL_TMP="/dev/shm/fastsc_wl_${SAMPLE_ID}_$$.txt"
+  WL_DIR="/dev/shm"
+  [ -d "$WL_DIR" ] && [ -w "$WL_DIR" ] || WL_DIR="$FAST_TMP_ROOT"
+  WL_TMP="${WL_DIR}/fastsc_wl_${SAMPLE_ID}_$$.txt"
   if command -v igzip >/dev/null 2>&1; then
     igzip -dc "$WHITELIST" > "$WL_TMP"
   else
@@ -168,28 +180,26 @@ if [[ "$WHITELIST" == *.gz ]]; then
   WL_USE="$WL_TMP"
 fi
 
-# 5. Stage genome index to /dev/shm (safe headroom checked!)
+# 6. Stage genome index to /dev/shm with PID lease tracking (never clobbers or releases fallback!)
 STAGED_GENOME="$GENOME_DIR"
 GENOME_LOAD_ARG="NoSharedMemory"
+DID_STAGE_SHM="0"
 if [ "$SHM_MODE" = "stage" ] && [ -x "$SHM_HELPER" ]; then
-  STAGED_GENOME=$("$SHM_HELPER" stage "$GENOME_DIR" "$SHM_TAG" "$MIN_FREE_RAM_GB")
+  STAGED_GENOME=$("$SHM_HELPER" stage "$GENOME_DIR" "$SHM_TAG" "$MIN_FREE_RAM_GB" "$$")
+  if [ "$STAGED_GENOME" = "/dev/shm/fastsc_${SHM_TAG}" ]; then
+    DID_STAGE_SHM="1"
+  fi
 elif [ "$SHM_MODE" = "loadkeep" ]; then
   GENOME_LOAD_ARG="LoadAndKeep"
 fi
 
-# 6. High-speed --outTmpDir (SSD > /dev/shm > OUT_DIR)
-FAST_TMP_ROOT="$OUT_DIR"
-if [ -x "$SHM_HELPER" ]; then
-  FAST_TMP_ROOT=$("$SHM_HELPER" detect-fast-tmp 20 "$MIN_FREE_RAM_GB" "$OUT_DIR")
-fi
-STAR_TMP="${FAST_TMP_ROOT}/fastsc_startmp_${SAMPLE_ID}_$$"
-rm -rf "$STAR_TMP"
-
+CR_TMP=""
 cleanup() {
   rm -rf "$STAR_TMP" 2>/dev/null || true
+  [ -n "$CR_TMP" ] && rm -rf "$CR_TMP" 2>/dev/null || true
   [ -n "$WL_TMP" ] && rm -f "$WL_TMP" 2>/dev/null || true
-  if [ "$SHM_MODE" = "stage" ] && [ "$KEEP_SHM" = "0" ] && [ -x "$SHM_HELPER" ]; then
-    "$SHM_HELPER" release "$SHM_TAG" || true
+  if [ "$DID_STAGE_SHM" = "1" ] && [ "$KEEP_SHM" = "0" ] && [ -x "$SHM_HELPER" ]; then
+    "$SHM_HELPER" release "$SHM_TAG" "$$" || true
   fi
 }
 trap cleanup EXIT
@@ -297,32 +307,66 @@ T0=$(date +%s)
 
 T_ALIGN=$(date +%s)
 
-# 8. Package standard CellRanger-compatible filtered_feature_bc_matrix/ (parallel gzip!)
+# 8. Package & strictly validate standard CellRanger-compatible filtered_feature_bc_matrix/
 SOLO_FILT="${PREFIX}Solo.out/${FEATURES}/filtered"
 CR_OUT="${PREFIX}filtered_feature_bc_matrix"
-if [ -d "$SOLO_FILT" ]; then
-  mkdir -p "$CR_OUT"
-  if command -v pigz >/dev/null 2>&1; then
-    GZ_CMD="pigz -c -p 4 -1"
-  elif command -v igzip >/dev/null 2>&1; then
-    GZ_CMD="igzip -c -1"
-  else
-    GZ_CMD="gzip -c -1"
-  fi
-  if [ -n "$BARCODE_SUFFIX" ]; then
-    awk -v sfx="$BARCODE_SUFFIX" '{ if (length($0) > 0 && substr($0, length($0)-length(sfx)+1) != sfx) print $0 sfx; else print $0 }' \
-      "${SOLO_FILT}/barcodes.tsv" | $GZ_CMD > "${CR_OUT}/barcodes.tsv.gz"
-  else
-    $GZ_CMD "${SOLO_FILT}/barcodes.tsv" > "${CR_OUT}/barcodes.tsv.gz"
-  fi
-  $GZ_CMD "${SOLO_FILT}/features.tsv" > "${CR_OUT}/features.tsv.gz"
-  $GZ_CMD "${SOLO_FILT}/matrix.mtx"   > "${CR_OUT}/matrix.mtx.gz"
+CR_TMP="${PREFIX}filtered_feature_bc_matrix.staging.$$"
+
+if [ ! -d "$SOLO_FILT" ]; then
+  echo "[FastSC-Align ERROR] Expected STARsolo filtered output directory missing: $SOLO_FILT" >&2
+  exit 1
 fi
+for req_raw in barcodes.tsv features.tsv matrix.mtx; do
+  if [ ! -s "${SOLO_FILT}/${req_raw}" ]; then
+    echo "[FastSC-Align ERROR] Expected STARsolo output file missing or empty: ${SOLO_FILT}/${req_raw}" >&2
+    exit 1
+  fi
+done
+
+rm -rf "$CR_TMP"
+mkdir -p "$CR_TMP"
+if command -v pigz >/dev/null 2>&1; then
+  GZ_ARR=(pigz -c -p 4 -1)
+elif command -v igzip >/dev/null 2>&1; then
+  GZ_ARR=(igzip -c -1)
+else
+  GZ_ARR=(gzip -c -1)
+fi
+
+if [ -n "$BARCODE_SUFFIX" ]; then
+  awk -v sfx="$BARCODE_SUFFIX" '{ if (length($0) > 0 && substr($0, length($0)-length(sfx)+1) != sfx) print $0 sfx; else print $0 }' \
+    "${SOLO_FILT}/barcodes.tsv" | "${GZ_ARR[@]}" > "${CR_TMP}/barcodes.tsv.gz"
+else
+  "${GZ_ARR[@]}" "${SOLO_FILT}/barcodes.tsv" > "${CR_TMP}/barcodes.tsv.gz"
+fi
+"${GZ_ARR[@]}" "${SOLO_FILT}/features.tsv" > "${CR_TMP}/features.tsv.gz"
+"${GZ_ARR[@]}" "${SOLO_FILT}/matrix.mtx"   > "${CR_TMP}/matrix.mtx.gz"
+
+# Verify all packaged gzip outputs exist, are non-empty, and decompress to non-empty content!
+for req_gz in barcodes.tsv.gz features.tsv.gz matrix.mtx.gz; do
+  gz_path="${CR_TMP}/${req_gz}"
+  if [ ! -s "$gz_path" ]; then
+    echo "[FastSC-Align ERROR] Packaged gzip matrix file missing or empty: $gz_path" >&2
+    exit 1
+  fi
+  uncomp_probe=$(gzip -dc "$gz_path" | head -c 1 | wc -c | tr -dc '0-9')
+  if [ "${uncomp_probe:-0}" -lt 1 ]; then
+    echo "[FastSC-Align ERROR] Packaged gzip matrix file decompresses to empty payload: $gz_path" >&2
+    exit 1
+  fi
+done
+
+# Atomically swap staged directory into final destination (never leaves stale old matrix on error)
+rm -rf "$CR_OUT"
+mv "$CR_TMP" "$CR_OUT"
+CR_TMP=""
 
 T_END=$(date +%s)
 ALIGN_SEC=$((T_ALIGN - T0))
 TOTAL_SEC=$((T_END - T0))
-echo "[FastSC-Align] DONE | align_sec=${ALIGN_SEC}s | total_sec=${TOTAL_SEC}s | matrix=${CR_OUT}"
+SUM_TMP="${PREFIX}fastsc_align_summary.tsv.tmp.$$"
 printf "sample_id\tchemistry\tthreads\tdecomp\tshm_mode\talign_sec\ttotal_sec\tmatrix_dir\n%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n" \
   "$SAMPLE_ID" "$CHEMISTRY" "$THREADS" "$DECOMP_CMD" "$SHM_MODE" "$ALIGN_SEC" "$TOTAL_SEC" "$CR_OUT" \
-  > "${PREFIX}fastsc_align_summary.tsv"
+  > "$SUM_TMP"
+mv "$SUM_TMP" "${PREFIX}fastsc_align_summary.tsv"
+echo "[FastSC-Align] DONE | align_sec=${ALIGN_SEC}s | total_sec=${TOTAL_SEC}s | matrix=${CR_OUT}"

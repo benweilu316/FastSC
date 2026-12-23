@@ -2,15 +2,15 @@
 #'
 #' Runs batch integration (native OpenMP Schur-complement [fastsc_harmony()]),
 #' a single shared HNSW-KNN search reused by both Jaccard SNN clustering and
-#' `uwot` UMAP (zero redundant KNN!), parallel C-igraph Leiden/Louvain across
-#' all resolutions, and parallel SGD UMAP.
+#' `uwot` UMAP (zero redundant KNN!), C-igraph Leiden / zero-copy CSR Louvain
+#' across all resolutions (no fork-after-OpenMP), and parallel SGD UMAP.
 #'
 #' @param obj A `Seurat` object with an existing `reduction` (e.g., `"pca"`).
 #' @param reduction Name of input reduction (default `"pca"`).
 #' @param dims Dimensions to use (default `1:40`).
 #' @param batch_var One or more batch column names in `obj@meta.data` (default `"orig.ident"`).
 #' @param do_harmony Logical; run batch integration (default `TRUE`).
-#' @param harmony_backend Integration engine: `"native"` (FastSC v3.0 C++17/OpenMP
+#' @param harmony_backend Integration engine: `"native"` (FastSC C++17/OpenMP
 #'   Schur-complement FastHarmony2, zero BLAS contention, exact full-atlas scaling)
 #'   or `"harmony"` (external `harmony::RunHarmony`).
 #' @param sketch_harmony `"auto"`, `TRUE`, or `FALSE`. Under `"native"`, exact
@@ -63,24 +63,31 @@ fastsc_integrate_cluster_umap <- function(obj,
   mat_full <- SeuratObject::Embeddings(obj, reduction)
   dims <- dims[dims <= ncol(mat_full)]
   n_cells <- nrow(mat_full)
+  cells_use <- base::rownames(mat_full)
   th <- fastsc_threads(threads, track = "latency", n_cells = n_cells)
+
+  # Align object metadata strictly by embedding cell order (P0-02)
+  md_aligned <- .fastsc_align_cells(obj@meta.data, cells = cells_use, name = "obj@meta.data")
 
   # 1. Batch integration (exact full native FastHarmony2 by default!)
   if (isTRUE(do_harmony)) {
-    miss <- base::setdiff(batch_var, base::colnames(obj@meta.data))
+    miss <- base::setdiff(batch_var, base::colnames(md_aligned))
     if (length(miss) > 0L) stop("batch_var not found in obj@meta.data: ", paste(miss, collapse = ", "))
-    n_batches <- sum(vapply(batch_var, function(v) length(base::unique(obj@meta.data[[v]])), integer(1L)))
-    if (all(vapply(batch_var, function(v) length(base::unique(obj@meta.data[[v]])) <= 1L, logical(1L)))) {
+    if (all(vapply(batch_var, function(v) length(base::unique(md_aligned[[v]])) <= 1L, logical(1L)))) {
       message("[FastSC] Only 1 batch level in batch_var -> skipping Harmony.")
       timings$harmony_sec <- 0
       use_mat <- mat_full[, dims, drop = FALSE]
     } else {
       use_sketch <- isTRUE(sketch_harmony) ||
         (identical(sketch_harmony, "auto") && n_cells > sketch_harmony_threshold && length(batch_var) == 1L)
+      if (use_sketch && length(batch_var) > 1L) {
+        warning("fastsc_sketch_harmony() supports only a single batch_var; falling back to exact full native fastsc_harmony().")
+        use_sketch <- FALSE
+      }
       mat_in <- mat_full[, dims, drop = FALSE]
       if (use_sketch) {
         sh <- fastsc_sketch_harmony(
-          mat_in, obj@meta.data[[batch_var[1L]]],
+          mat_in, md_aligned[[batch_var[1L]]],
           leverage_scores = leverage_scores,
           sketch_n = 150000L, nclust = 100L,
           max_iter = as.integer(harmony_max_iter),
@@ -91,7 +98,7 @@ fastsc_integrate_cluster_umap <- function(obj,
       } else if (identical(harmony_backend, "native")) {
         t0 <- proc.time()[3]
         h_emb <- fastsc_harmony(
-          data_mat = mat_in, meta_data = obj@meta.data, vars_use = batch_var,
+          data_mat = mat_in, meta_data = md_aligned, vars_use = batch_var,
           theta = harmony_theta, alpha = harmony_alpha,
           max_iter_harmony = as.integer(harmony_max_iter),
           threads = th, seed = seed, progress = progress
@@ -102,20 +109,20 @@ fastsc_integrate_cluster_umap <- function(obj,
           stop("Package 'harmony' is not installed; use harmony_backend = 'native'.")
         }
         t0 <- proc.time()[3]
-        # Lock BLAS = 1 (empirically verified fastest & 100% deadlock-free for Harmony 2.0.4!)
+        snap_th <- .fastsc_snapshot_thread_state()
+        on.exit(.fastsc_restore_thread_state(snap_th), add = TRUE)
         try(RhpcBLASctl::blas_set_num_threads(1L), silent = TRUE)
         phys <- tryCatch(RhpcBLASctl::get_num_cores(), error = function(e) th)
         nc <- min(th, as.integer(phys))
         try(RhpcBLASctl::omp_set_num_threads(nc), silent = TRUE)
         set.seed(seed)
         h_emb <- harmony::RunHarmony(
-          data_mat = mat_in, meta_data = obj@meta.data, vars_use = batch_var,
+          data_mat = mat_in, meta_data = md_aligned, vars_use = batch_var,
           max_iter = as.integer(harmony_max_iter), ncores = nc, verbose = FALSE
         )
-        try(RhpcBLASctl::omp_set_num_threads(th), silent = TRUE)
         timings$harmony_sec <- proc.time()[3] - t0
       }
-      base::rownames(h_emb) <- base::rownames(mat_in)
+      base::rownames(h_emb) <- cells_use
       base::colnames(h_emb) <- paste0("harmony_", seq_len(ncol(h_emb)))
       obj[["harmony"]] <- SeuratObject::CreateDimReducObject(
         embeddings = h_emb, key = "harmony_", assay = SeuratObject::DefaultAssay(obj)
@@ -143,7 +150,7 @@ fastsc_integrate_cluster_umap <- function(obj,
   snn <- fast_snn_from_knn_cpp(knn$idx, prune_snn = 1.0 / 15.0, n_threads = th, show_progress = show_prog)
   timings$snn_sec <- proc.time()[3] - t0
 
-  # 4. Native OpenMP C++ CSR Louvain (zero igraph overhead!) or parallel C-igraph Leiden
+  # 4. Native OpenMP C++ CSR Louvain (zero-copy Level-0 CSR!) or fork-safe C-igraph Leiden
   t0 <- proc.time()[3]
   merge_singletons <- function(cl, knn_idx, min_sz = 10L) {
     cl <- as.integer(cl)
@@ -191,32 +198,36 @@ fastsc_integrate_cluster_umap <- function(obj,
     })
   } else {
     edges_mat <- base::cbind(snn$from, snn$to)
-    g <- igraph::graph_from_edgelist(edges_mat, directed = FALSE)
-    if (igraph::vcount(g) < n_cells) g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
-    igraph::E(g)$weight <- snn$weight
-
-    res_cores <- if (.Platform$OS.type == "unix" && length(resolutions) > 1L) {
-      min(length(resolutions), max(1L, as.integer(floor(th / 4))))
+    g <- if (nrow(edges_mat) > 0L) {
+      igraph::graph_from_edgelist(edges_mat, directed = FALSE)
     } else {
-      1L
+      igraph::make_empty_graph(n = n_cells, directed = FALSE)
     }
+    if (igraph::vcount(g) < n_cells) g <- igraph::add_vertices(g, n_cells - igraph::vcount(g))
+    if (length(snn$weight) > 0L) igraph::E(g)$weight <- snn$weight
+
+    # P1-25 fix: sequential fork-free execution avoids OpenMP + fork() deadlocks/crashes
     cl_fun <- function(r) {
       set.seed(seed)
       raw_cl <- as.integer(igraph::membership(
         igraph::cluster_leiden(g, objective_function = "modularity",
-                               weights = igraph::E(g)$weight,
+                               weights = if (length(snn$weight) > 0L) igraph::E(g)$weight else NULL,
                                resolution = r, n_iterations = 2L)
       )) - 1L
       merge_singletons(raw_cl, knn$idx, min_sz = as.integer(min_cluster_size))
     }
-    cl_list <- if (res_cores > 1L) {
-      parallel::mclapply(resolutions, cl_fun, mc.cores = res_cores)
-    } else {
-      lapply(resolutions, cl_fun)
-    }
+    cl_list <- lapply(resolutions, cl_fun)
   }
   names(cl_list) <- paste0("fast_", cluster_alg, "_res.", resolutions)
-  for (nm in names(cl_list)) obj@meta.data[[nm]] <- factor(cl_list[[nm]])
+  for (nm in names(cl_list)) {
+    f_col <- factor(cl_list[[nm]])
+    if (!is.null(cells_use) && length(cells_use) == n_cells) {
+      names(f_col) <- cells_use
+      obj@meta.data[cells_use, nm] <- f_col
+    } else {
+      obj@meta.data[[nm]] <- f_col
+    }
+  }
   timings$cluster_sec <- proc.time()[3] - t0
 
   # 5. Parallel uwot UMAP reusing precomputed HNSW KNN
@@ -235,7 +246,7 @@ fastsc_integrate_cluster_umap <- function(obj,
       batch = TRUE,
       verbose = FALSE
     )
-    base::rownames(u_emb) <- base::rownames(use_mat)
+    base::rownames(u_emb) <- cells_use
     base::colnames(u_emb) <- c("UMAP_1", "UMAP_2")
     obj[["umap"]] <- SeuratObject::CreateDimReducObject(
       embeddings = u_emb, key = "UMAP_", assay = SeuratObject::DefaultAssay(obj)
@@ -253,11 +264,11 @@ fastsc_integrate_cluster_umap <- function(obj,
 #'
 #' One-call accelerated workflow: Zero-Dense Normalization (`"sct"` or `"lognorm"`)
 #' + optional exact zero-dense covariate regression + Randomized SVD + Native
-#' OpenMP FastHarmony2 + Shared HNSW-KNN + Jaccard SNN + Parallel Leiden/Louvain
+#' OpenMP FastHarmony2 + Shared HNSW-KNN + Jaccard SNN + Fork-Safe Leiden/Louvain
 #' + Parallel `uwot` UMAP.
 #'
 #' @param scRNA A `Seurat` v4 or v5 object.
-#' @param assay Input counts assay (default `"RNA"`).
+#' @param assay Optional input counts assay (`NULL` auto-selects `"RNA"` / default assay).
 #' @param mode `"sct"` (analytical NB Pearson residuals) or `"lognorm"` (exact VST).
 #' @param theta_mode `"gene_nb"` (default) or `"fixed_100"`.
 #' @param vars.to.regress Optional metadata variable names to regress out with
@@ -265,9 +276,10 @@ fastsc_integrate_cluster_umap <- function(obj,
 #' @param n_hvg Number of variable genes (default `2000L`).
 #' @param npcs Number of principal components (default `50L`).
 #' @param pc.num PCs fed into Harmony / KNN (default `1:40`).
+#' @param q_iter Number of randomized SVD power iterations (default `5L`).
 #' @param harmony Logical; run batch integration (default `TRUE`).
 #' @param batch_var Batch metadata column name(s) (default `"orig.ident"`).
-#' @param harmony_backend `"native"` (default FastSC v3.0 C++ FastHarmony2) or `"harmony"`.
+#' @param harmony_backend `"native"` (default FastSC C++ FastHarmony2) or `"harmony"`.
 #' @param sketch_harmony `"auto"`, `TRUE`, or `FALSE`.
 #' @param harmony_max_iter Maximum Harmony EM iterations (default `10L`).
 #' @param reduction Logical; if `FALSE`, reuses existing `"harmony"` or `"pca"`
@@ -284,13 +296,14 @@ fastsc_integrate_cluster_umap <- function(obj,
 #'   clustering metadata (`seurat_clusters` and `fast_<alg>_res.<r>`).
 #' @export
 fast_findcluster <- function(scRNA,
-                             assay = "RNA",
+                             assay = NULL,
                              mode = c("sct", "lognorm"),
                              theta_mode = c("gene_nb", "fixed_100"),
                              vars.to.regress = NULL,
                              n_hvg = 2000L,
                              npcs = 50L,
                              pc.num = 1:40,
+                             q_iter = 5L,
                              harmony = TRUE,
                              batch_var = "orig.ident",
                              harmony_backend = c("native", "harmony"),
@@ -319,7 +332,8 @@ fast_findcluster <- function(scRNA,
       scRNA, assay = assay, mode = mode, theta_mode = theta_mode,
       vars.to.regress = vars.to.regress,
       n_hvg = as.integer(n_hvg), npcs = max(as.integer(npcs), max(pc.num)),
-      q_iter = 3L, reduction_name = "pca", threads = threads, seed = seed, progress = progress
+      q_iter = as.integer(q_iter), reduction_name = "pca",
+      threads = threads, seed = seed, progress = progress
     )
     SeuratObject::VariableFeatures(scRNA, assay = prep$assay) <- prep$hvg
     scRNA[["pca"]] <- prep$dimreduc

@@ -14,11 +14,18 @@ OPT_LIBS=""
 TMP_CPP=$(mktemp "${TMPDIR:-/tmp}/fastsc_conf_XXXXXX.cpp" 2>/dev/null || echo "/tmp/fastsc_conf_$$.cpp")
 TMP_BIN="${TMP_CPP}.out"
 
-# 1. Detect optional SIMD libdeflate
+# 1. Detect optional SIMD libdeflate (verify actual gzip compress + decompress_ex APIs used by FastSC)
 cat > "${TMP_CPP}" <<'EOF'
 #include <libdeflate.h>
+#include <cstddef>
 int main() {
   struct libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+  struct libdeflate_compressor* c = libdeflate_alloc_compressor(1);
+  char in[4] = {0}, out[64] = {0};
+  size_t a_in = 0, a_out = 0;
+  if (c) (void)libdeflate_gzip_compress(c, in, 4, out, sizeof(out));
+  if (d) (void)libdeflate_gzip_decompress_ex(d, out, 4, in, sizeof(in), &a_in, &a_out);
+  if (c) libdeflate_free_compressor(c);
   if (d) libdeflate_free_decompressor(d);
   return 0;
 }
@@ -72,5 +79,6 @@ rm -f "${TMP_CPP}" "${TMP_BIN}"
 
 sed -e "s|@OPT_CXXFLAGS@|${OPT_CXXFLAGS}|g" \
     -e "s|@OPT_LIBS@|${OPT_LIBS}|g" \
-    src/Makevars.in > src/Makevars
+    src/Makevars.in > src/Makevars || { echo "FastSC configure: failed to generate src/Makevars" >&2; exit 1; }
+test -s src/Makevars || { echo "FastSC configure: generated src/Makevars is empty" >&2; exit 1; }
 exit 0

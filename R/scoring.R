@@ -6,12 +6,13 @@
 #'
 #' Supports two mathematically exact modes:
 #' * `method = "ucell"`: Exact rank-based Mann-Whitney U score matching
-#'   Andreatta & Carmona (2021) `UCell` (handles positive `"GENE+"` and
-#'   negative `"GENE-"` markers, exact average ties across `max_rank` boundary,
-#'   and exploits per-cell monotonicity of `log1p(CP10K)` to rank raw counts
-#'   directly with zero precision loss).
+#'   Andreatta & Carmona (2021) `UCell` 2.6.2 (handles positive `"GENE+"` and
+#'   negative `"GENE-"` markers, effective `min(max_rank, G)` cap, exact zero-tie
+#'   midrank on small gene sets, and exact `O(nnz + V)` integer UMI histogram
+#'   ranking with zero numerical error).
 #' * `method = "seurat"`: Exact expression-binned background-controlled score
-#'   matching `Seurat::AddModuleScore()` via collapsed sparse linear weights.
+#'   matching `Seurat::AddModuleScore()` (unique-deduplicated control gene set
+#'   per module with collapsed sparse linear weights).
 #'
 #' @param obj A `Seurat`, `SingleCellExperiment`, `dgCMatrix`, or list of `dgCMatrix`.
 #' @param features Named `list` of character vectors (one gene signature per element).
@@ -91,37 +92,48 @@ fastsc_score_genes <- function(obj,
       show_progress  = .fastsc_use_progress(progress)
     )
   } else {
-    # Exact Seurat AddModuleScore: bin genes by average log1p expression, sample ctrl per bin
+    # Exact Seurat 5.4.0 AddModuleScore semantics:
+    # 1. Bin genes by average log1p(CP10K) expression.
+    # 2. Sample up to `ctrl` control genes per signature gene from its bin.
+    # 3. Take unique() across all sampled control genes for the module BEFORE
+    #    assigning equal -1/|ctrl_unique| weights (P0-28 fix!), then collapse into
+    #    sparse linear weights for the single-pass C++ kernel.
     st <- fast_multilayer_stats_cpp(counts_list, scale_factor = 1e4, n_threads = th)
     avg_expr <- st$log_mean
     set.seed(seed)
     rk <- rank(avg_expr, ties.method = "random")
-    bins <- as.integer(ceiling(rk * as.integer(nbin) / G))
+    nbin_eff <- max(1L, min(as.integer(nbin), G))
+    bins <- as.integer(ceiling(rk * nbin_eff / G))
     bins[bins < 1L] <- 1L
-    bins[bins > as.integer(nbin)] <- as.integer(nbin)
+    bins[bins > nbin_eff] <- nbin_eff
     bin_genes <- split(seq_len(G), bins)
 
     g_chunks <- vector("list", M)
     m_chunks <- vector("list", M)
     w_chunks <- vector("list", M)
     wt_buf <- numeric(G)
+    ctrl_int <- max(1L, as.integer(ctrl))
     for (m in seq_len(M)) {
       gv <- base::unique(sub("[+-]$", "", as.character(features[[m]])))
       f_idx <- as.integer(stats::na.omit(base::match(gv, genes)))
       lf <- length(f_idx)
       if (lf == 0L) next
-      wt_buf[f_idx] <- wt_buf[f_idx] + (1.0 / lf)
-      touched_ctrl <- integer(0)
-      for (gi in f_idx) {
+      wt_buf[f_idx] <- wt_buf[f_idx] + (1.0 / as.numeric(lf))
+      ctrl_list <- vector("list", lf)
+      for (ii in seq_len(lf)) {
+        gi <- f_idx[ii]
         pool <- bin_genes[[as.character(bins[gi])]]
-        picked <- if (length(pool) <= ctrl) pool else sample(pool, size = as.integer(ctrl), replace = FALSE)
-        if (length(picked) > 0L) {
-          # Normalize each feature's background strictly by its actual sampled control count!
-          wt_buf[picked] <- wt_buf[picked] - 1.0 / (lf * as.numeric(length(picked)))
-          touched_ctrl <- c(touched_ctrl, picked)
+        ctrl_list[[ii]] <- if (length(pool) <= ctrl_int) {
+          pool
+        } else {
+          sample(pool, size = ctrl_int, replace = FALSE)
         }
       }
-      touched <- base::unique(c(f_idx, touched_ctrl))
+      ctrl_uniq <- base::unique(unlist(ctrl_list, use.names = FALSE))
+      if (length(ctrl_uniq) > 0L) {
+        wt_buf[ctrl_uniq] <- wt_buf[ctrl_uniq] - (1.0 / as.numeric(length(ctrl_uniq)))
+      }
+      touched <- base::unique(c(f_idx, ctrl_uniq))
       nz_t <- touched[abs(wt_buf[touched]) > 1e-15]
       g_chunks[[m]] <- as.integer(nz_t)
       m_chunks[[m]] <- rep(as.integer(m), length(nz_t))
@@ -131,16 +143,19 @@ fastsc_score_genes <- function(obj,
     g_all <- unlist(g_chunks, use.names = FALSE)
     m_all <- unlist(m_chunks, use.names = FALSE)
     w_all <- unlist(w_chunks, use.names = FALSE)
+    if (is.null(g_all)) {
+      g_all <- integer(0); m_all <- integer(0); w_all <- numeric(0)
+    }
 
     mat <- fast_module_score_cpp(
-      counts_list  = counts_list,
-      cell_umi     = st$cell_umi,
-      gene_idx1    = as.integer(g_all),
-      mod_idx1     = as.integer(m_all),
-      weights      = as.numeric(w_all),
-      n_modules    = as.integer(M),
-      scale_factor = 1e4,
-      n_threads    = th,
+      counts_list   = counts_list,
+      cell_umi      = st$cell_umi,
+      gene_idx1     = as.integer(g_all),
+      mod_idx1      = as.integer(m_all),
+      weights       = as.numeric(w_all),
+      n_modules     = as.integer(M),
+      scale_factor  = 1e4,
+      n_threads     = th,
       show_progress = .fastsc_use_progress(progress)
     )
   }
@@ -149,8 +164,12 @@ fastsc_score_genes <- function(obj,
   base::colnames(mat) <- names(features)
 
   if (isTRUE(add_to_meta) && base::inherits(obj, "Seurat")) {
+    md_cells <- base::rownames(obj@meta.data)
+    if (!is.null(md_cells) && anyNA(base::match(md_cells, cells))) {
+      stop("Some Seurat metadata cells are missing from computed score matrix.")
+    }
     for (nm in base::colnames(mat)) {
-      obj@meta.data[[nm]] <- mat[base::rownames(obj@meta.data), nm]
+      obj@meta.data[[nm]] <- mat[md_cells, nm]
     }
     return(obj)
   }

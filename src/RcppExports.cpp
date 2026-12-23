@@ -12,8 +12,8 @@ Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
 // fast_doublet_pca_cpp
-List fast_doublet_pca_cpp(const S4& counts_mat, int n_pcs, double min_counts, int min_cells, double min_mean, double max_mean, double min_disp, int n_hvg_max, double sim_doublet_ratio, double umi_subsampling, bool log_transform, bool mean_center, bool normalize_variance, int q_iter, int n_threads, int seed, const IntegerVector& col_idx1);
-RcppExport SEXP _FastSC_fast_doublet_pca_cpp(SEXP counts_matSEXP, SEXP n_pcsSEXP, SEXP min_countsSEXP, SEXP min_cellsSEXP, SEXP min_meanSEXP, SEXP max_meanSEXP, SEXP min_dispSEXP, SEXP n_hvg_maxSEXP, SEXP sim_doublet_ratioSEXP, SEXP umi_subsamplingSEXP, SEXP log_transformSEXP, SEXP mean_centerSEXP, SEXP normalize_varianceSEXP, SEXP q_iterSEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP col_idx1SEXP) {
+List fast_doublet_pca_cpp(const S4& counts_mat, int n_pcs, double min_counts, int min_cells, double min_mean, double max_mean, double min_disp, int n_hvg_max, double sim_doublet_ratio, double umi_subsampling, bool log_transform, bool mean_center, bool normalize_variance, int q_iter, int n_threads, int seed, const IntegerVector& col_idx1, std::string reference, bool compute_sim_depth);
+RcppExport SEXP _FastSC_fast_doublet_pca_cpp(SEXP counts_matSEXP, SEXP n_pcsSEXP, SEXP min_countsSEXP, SEXP min_cellsSEXP, SEXP min_meanSEXP, SEXP max_meanSEXP, SEXP min_dispSEXP, SEXP n_hvg_maxSEXP, SEXP sim_doublet_ratioSEXP, SEXP umi_subsamplingSEXP, SEXP log_transformSEXP, SEXP mean_centerSEXP, SEXP normalize_varianceSEXP, SEXP q_iterSEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP col_idx1SEXP, SEXP referenceSEXP, SEXP compute_sim_depthSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -34,7 +34,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< const IntegerVector& >::type col_idx1(col_idx1SEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_doublet_pca_cpp(counts_mat, n_pcs, min_counts, min_cells, min_mean, max_mean, min_disp, n_hvg_max, sim_doublet_ratio, umi_subsampling, log_transform, mean_center, normalize_variance, q_iter, n_threads, seed, col_idx1));
+    Rcpp::traits::input_parameter< std::string >::type reference(referenceSEXP);
+    Rcpp::traits::input_parameter< bool >::type compute_sim_depth(compute_sim_depthSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_doublet_pca_cpp(counts_mat, n_pcs, min_counts, min_cells, min_mean, max_mean, min_disp, n_hvg_max, sim_doublet_ratio, umi_subsampling, log_transform, mean_center, normalize_variance, q_iter, n_threads, seed, col_idx1, reference, compute_sim_depth));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -119,8 +121,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // fast_pseudobulk_cpp
-List fast_pseudobulk_cpp(const List& counts_list, const IntegerVector& group_id1, int n_groups, const NumericVector& cell_umi, double scale_factor, int n_threads, bool show_progress);
-RcppExport SEXP _FastSC_fast_pseudobulk_cpp(SEXP counts_listSEXP, SEXP group_id1SEXP, SEXP n_groupsSEXP, SEXP cell_umiSEXP, SEXP scale_factorSEXP, SEXP n_threadsSEXP, SEXP show_progressSEXP) {
+List fast_pseudobulk_cpp(const List& counts_list, const IntegerVector& group_id1, int n_groups, const NumericVector& cell_umi, double scale_factor, int n_threads, bool show_progress, bool counts_only);
+RcppExport SEXP _FastSC_fast_pseudobulk_cpp(SEXP counts_listSEXP, SEXP group_id1SEXP, SEXP n_groupsSEXP, SEXP cell_umiSEXP, SEXP scale_factorSEXP, SEXP n_threadsSEXP, SEXP show_progressSEXP, SEXP counts_onlySEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -131,7 +133,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type scale_factor(scale_factorSEXP);
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< bool >::type show_progress(show_progressSEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_pseudobulk_cpp(counts_list, group_id1, n_groups, cell_umi, scale_factor, n_threads, show_progress));
+    Rcpp::traits::input_parameter< bool >::type counts_only(counts_onlySEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_pseudobulk_cpp(counts_list, group_id1, n_groups, cell_umi, scale_factor, n_threads, show_progress, counts_only));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -183,6 +186,36 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// fast_lisi_multi_cpp
+NumericMatrix fast_lisi_multi_cpp(const IntegerMatrix& knn_idx, const NumericMatrix& knn_dist, const IntegerMatrix& label_mat1, const IntegerVector& n_labels_vec, double perplexity, int n_threads);
+RcppExport SEXP _FastSC_fast_lisi_multi_cpp(SEXP knn_idxSEXP, SEXP knn_distSEXP, SEXP label_mat1SEXP, SEXP n_labels_vecSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const IntegerMatrix& >::type knn_idx(knn_idxSEXP);
+    Rcpp::traits::input_parameter< const NumericMatrix& >::type knn_dist(knn_distSEXP);
+    Rcpp::traits::input_parameter< const IntegerMatrix& >::type label_mat1(label_mat1SEXP);
+    Rcpp::traits::input_parameter< const IntegerVector& >::type n_labels_vec(n_labels_vecSEXP);
+    Rcpp::traits::input_parameter< double >::type perplexity(perplexitySEXP);
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_lisi_multi_cpp(knn_idx, knn_dist, label_mat1, n_labels_vec, perplexity, n_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// fast_group_singletons_cpp
+IntegerVector fast_group_singletons_cpp(const S4& snn_mat, const IntegerVector& clusters, int seed, bool relabel);
+RcppExport SEXP _FastSC_fast_group_singletons_cpp(SEXP snn_matSEXP, SEXP clustersSEXP, SEXP seedSEXP, SEXP relabelSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const S4& >::type snn_mat(snn_matSEXP);
+    Rcpp::traits::input_parameter< const IntegerVector& >::type clusters(clustersSEXP);
+    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< bool >::type relabel(relabelSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_group_singletons_cpp(snn_mat, clusters, seed, relabel));
+    return rcpp_result_gen;
+END_RCPP
+}
 // fast_louvain_cpp
 List fast_louvain_cpp(const S4& snn_mat, const NumericVector& resolutions, int n_start, int n_iter, int seed, bool group_singletons, int n_threads, bool show_progress);
 RcppExport SEXP _FastSC_fast_louvain_cpp(SEXP snn_matSEXP, SEXP resolutionsSEXP, SEXP n_startSEXP, SEXP n_iterSEXP, SEXP seedSEXP, SEXP group_singletonsSEXP, SEXP n_threadsSEXP, SEXP show_progressSEXP) {
@@ -201,9 +234,22 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// fast_mat_fingerprint_cpp
+std::string fast_mat_fingerprint_cpp(const NumericMatrix& mat, const CharacterVector& row_names, int n_threads);
+RcppExport SEXP _FastSC_fast_mat_fingerprint_cpp(SEXP matSEXP, SEXP row_namesSEXP, SEXP n_threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const NumericMatrix& >::type mat(matSEXP);
+    Rcpp::traits::input_parameter< const CharacterVector& >::type row_names(row_namesSEXP);
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_mat_fingerprint_cpp(mat, row_names, n_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // fast_harmony_cpp
-List fast_harmony_cpp(const NumericMatrix& Z_in, const IntegerMatrix& batch_mat, const IntegerVector& n_levels, const NumericVector& theta_vec, int nclust, double sigma, double alpha, double lambda_fixed, double lambda_min, double tau, double block_size, double batch_prop_cutoff, int max_iter_harmony, int max_iter_cluster, double eps_cluster, double eps_harmony, int n_threads, int seed, bool show_progress);
-RcppExport SEXP _FastSC_fast_harmony_cpp(SEXP Z_inSEXP, SEXP batch_matSEXP, SEXP n_levelsSEXP, SEXP theta_vecSEXP, SEXP nclustSEXP, SEXP sigmaSEXP, SEXP alphaSEXP, SEXP lambda_fixedSEXP, SEXP lambda_minSEXP, SEXP tauSEXP, SEXP block_sizeSEXP, SEXP batch_prop_cutoffSEXP, SEXP max_iter_harmonySEXP, SEXP max_iter_clusterSEXP, SEXP eps_clusterSEXP, SEXP eps_harmonySEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP show_progressSEXP) {
+List fast_harmony_cpp(const NumericMatrix& Z_in, const IntegerMatrix& batch_mat, const IntegerVector& n_levels, const NumericVector& theta_vec, int nclust, double sigma, double alpha, double lambda_fixed, double lambda_min, double tau, double block_size, double batch_prop_cutoff, int max_iter_harmony, int max_iter_cluster, double eps_cluster, double eps_harmony, int n_threads, int seed, bool show_progress, const NumericVector& lambda_vec);
+RcppExport SEXP _FastSC_fast_harmony_cpp(SEXP Z_inSEXP, SEXP batch_matSEXP, SEXP n_levelsSEXP, SEXP theta_vecSEXP, SEXP nclustSEXP, SEXP sigmaSEXP, SEXP alphaSEXP, SEXP lambda_fixedSEXP, SEXP lambda_minSEXP, SEXP tauSEXP, SEXP block_sizeSEXP, SEXP batch_prop_cutoffSEXP, SEXP max_iter_harmonySEXP, SEXP max_iter_clusterSEXP, SEXP eps_clusterSEXP, SEXP eps_harmonySEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP show_progressSEXP, SEXP lambda_vecSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -226,7 +272,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< bool >::type show_progress(show_progressSEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_harmony_cpp(Z_in, batch_mat, n_levels, theta_vec, nclust, sigma, alpha, lambda_fixed, lambda_min, tau, block_size, batch_prop_cutoff, max_iter_harmony, max_iter_cluster, eps_cluster, eps_harmony, n_threads, seed, show_progress));
+    Rcpp::traits::input_parameter< const NumericVector& >::type lambda_vec(lambda_vecSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_harmony_cpp(Z_in, batch_mat, n_levels, theta_vec, nclust, sigma, alpha, lambda_fixed, lambda_min, tau, block_size, batch_prop_cutoff, max_iter_harmony, max_iter_cluster, eps_cluster, eps_harmony, n_threads, seed, show_progress, lambda_vec));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -244,8 +291,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // fast_read_10x_matrices_cpp
-List fast_read_10x_matrices_cpp(const CharacterVector& paths, const CharacterVector& sample_ids, const LogicalVector& is_zip, const List& row_map_list, int n_target_genes, bool prepend_sample, std::string sep, int min_genes, double min_counts, double max_pct_mt, const LogicalVector& mt_mask, const LogicalVector& rb_mask, const LogicalVector& hb_mask, double max_nnz_per_chunk, int n_threads, bool show_progress);
-RcppExport SEXP _FastSC_fast_read_10x_matrices_cpp(SEXP pathsSEXP, SEXP sample_idsSEXP, SEXP is_zipSEXP, SEXP row_map_listSEXP, SEXP n_target_genesSEXP, SEXP prepend_sampleSEXP, SEXP sepSEXP, SEXP min_genesSEXP, SEXP min_countsSEXP, SEXP max_pct_mtSEXP, SEXP mt_maskSEXP, SEXP rb_maskSEXP, SEXP hb_maskSEXP, SEXP max_nnz_per_chunkSEXP, SEXP n_threadsSEXP, SEXP show_progressSEXP) {
+List fast_read_10x_matrices_cpp(const CharacterVector& paths, const CharacterVector& sample_ids, const LogicalVector& is_zip, const List& row_map_list, int n_target_genes, bool prepend_sample, std::string sep, int min_genes, double min_counts, double max_pct_mt, const LogicalVector& mt_mask, const LogicalVector& rb_mask, const LogicalVector& hb_mask, double max_nnz_per_chunk, int n_threads, bool show_progress, bool allow_small_chunk);
+RcppExport SEXP _FastSC_fast_read_10x_matrices_cpp(SEXP pathsSEXP, SEXP sample_idsSEXP, SEXP is_zipSEXP, SEXP row_map_listSEXP, SEXP n_target_genesSEXP, SEXP prepend_sampleSEXP, SEXP sepSEXP, SEXP min_genesSEXP, SEXP min_countsSEXP, SEXP max_pct_mtSEXP, SEXP mt_maskSEXP, SEXP rb_maskSEXP, SEXP hb_maskSEXP, SEXP max_nnz_per_chunkSEXP, SEXP n_threadsSEXP, SEXP show_progressSEXP, SEXP allow_small_chunkSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -265,7 +312,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type max_nnz_per_chunk(max_nnz_per_chunkSEXP);
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< bool >::type show_progress(show_progressSEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_read_10x_matrices_cpp(paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample, sep, min_genes, min_counts, max_pct_mt, mt_mask, rb_mask, hb_mask, max_nnz_per_chunk, n_threads, show_progress));
+    Rcpp::traits::input_parameter< bool >::type allow_small_chunk(allow_small_chunkSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_read_10x_matrices_cpp(paths, sample_ids, is_zip, row_map_list, n_target_genes, prepend_sample, sep, min_genes, min_counts, max_pct_mt, mt_mask, rb_mask, hb_mask, max_nnz_per_chunk, n_threads, show_progress, allow_small_chunk));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -287,6 +335,17 @@ BEGIN_RCPP
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
     rcpp_result_gen = Rcpp::wrap(fast_path_hash_cpp(path));
+    return rcpp_result_gen;
+END_RCPP
+}
+// fast_file_fingerprint_cpp
+std::string fast_file_fingerprint_cpp(std::string path);
+RcppExport SEXP _FastSC_fast_file_fingerprint_cpp(SEXP pathSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_file_fingerprint_cpp(path));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -315,8 +374,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // fast_save_fscr_cpp
-List fast_save_fscr_cpp(SEXP obj, std::string file, int level, int n_threads, double slab_min_bytes, std::string meta_src_file, bool show_progress, std::string prog_label);
-RcppExport SEXP _FastSC_fast_save_fscr_cpp(SEXP objSEXP, SEXP fileSEXP, SEXP levelSEXP, SEXP n_threadsSEXP, SEXP slab_min_bytesSEXP, SEXP meta_src_fileSEXP, SEXP show_progressSEXP, SEXP prog_labelSEXP) {
+List fast_save_fscr_cpp(SEXP obj, std::string file, int level, int n_threads, double slab_min_bytes, std::string meta_src_file, bool show_progress, std::string prog_label, std::string expected_src_fp);
+RcppExport SEXP _FastSC_fast_save_fscr_cpp(SEXP objSEXP, SEXP fileSEXP, SEXP levelSEXP, SEXP n_threadsSEXP, SEXP slab_min_bytesSEXP, SEXP meta_src_fileSEXP, SEXP show_progressSEXP, SEXP prog_labelSEXP, SEXP expected_src_fpSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -328,7 +387,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type meta_src_file(meta_src_fileSEXP);
     Rcpp::traits::input_parameter< bool >::type show_progress(show_progressSEXP);
     Rcpp::traits::input_parameter< std::string >::type prog_label(prog_labelSEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_save_fscr_cpp(obj, file, level, n_threads, slab_min_bytes, meta_src_file, show_progress, prog_label));
+    Rcpp::traits::input_parameter< std::string >::type expected_src_fp(expected_src_fpSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_save_fscr_cpp(obj, file, level, n_threads, slab_min_bytes, meta_src_file, show_progress, prog_label, expected_src_fp));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -490,7 +550,7 @@ BEGIN_RCPP
 END_RCPP
 }
 // fast_zero_dense_pca_cpp
-List fast_zero_dense_pca_cpp(const List& counts_list, const IntegerVector& hvg_idx1, const NumericVector& cell_umi, int mode, const NumericVector& param1, const NumericVector& param2, const NumericVector& res_mean, const NumericMatrix& cov_mat, bool scale_after_regress, double scale_factor, double clip_val, int npcs, int oversample, int q_iter, int n_threads, int seed, bool show_progress);
+List fast_zero_dense_pca_cpp(const List& counts_list, const IntegerVector& hvg_idx1, const NumericVector& cell_umi, int mode, const NumericVector& param1, const NumericVector& param2, const NumericVector& res_mean, Rcpp::Nullable<NumericMatrix> cov_mat, bool scale_after_regress, double scale_factor, double clip_val, int npcs, int oversample, int q_iter, int n_threads, int seed, bool show_progress);
 RcppExport SEXP _FastSC_fast_zero_dense_pca_cpp(SEXP counts_listSEXP, SEXP hvg_idx1SEXP, SEXP cell_umiSEXP, SEXP modeSEXP, SEXP param1SEXP, SEXP param2SEXP, SEXP res_meanSEXP, SEXP cov_matSEXP, SEXP scale_after_regressSEXP, SEXP scale_factorSEXP, SEXP clip_valSEXP, SEXP npcsSEXP, SEXP oversampleSEXP, SEXP q_iterSEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP show_progressSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
@@ -502,7 +562,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const NumericVector& >::type param1(param1SEXP);
     Rcpp::traits::input_parameter< const NumericVector& >::type param2(param2SEXP);
     Rcpp::traits::input_parameter< const NumericVector& >::type res_mean(res_meanSEXP);
-    Rcpp::traits::input_parameter< const NumericMatrix& >::type cov_mat(cov_matSEXP);
+    Rcpp::traits::input_parameter< Rcpp::Nullable<NumericMatrix> >::type cov_mat(cov_matSEXP);
     Rcpp::traits::input_parameter< bool >::type scale_after_regress(scale_after_regressSEXP);
     Rcpp::traits::input_parameter< double >::type scale_factor(scale_factorSEXP);
     Rcpp::traits::input_parameter< double >::type clip_val(clip_valSEXP);
@@ -518,24 +578,28 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_FastSC_fast_doublet_pca_cpp", (DL_FUNC) &_FastSC_fast_doublet_pca_cpp, 17},
+    {"_FastSC_fast_doublet_pca_cpp", (DL_FUNC) &_FastSC_fast_doublet_pca_cpp, 19},
     {"_FastSC_fast_doublet_score_cpp", (DL_FUNC) &_FastSC_fast_doublet_score_cpp, 15},
     {"_FastSC_fast_ivf_knn_cpp", (DL_FUNC) &_FastSC_fast_ivf_knn_cpp, 7},
     {"_FastSC_fast_module_score_cpp", (DL_FUNC) &_FastSC_fast_module_score_cpp, 9},
     {"_FastSC_fast_ucell_cpp", (DL_FUNC) &_FastSC_fast_ucell_cpp, 9},
-    {"_FastSC_fast_pseudobulk_cpp", (DL_FUNC) &_FastSC_fast_pseudobulk_cpp, 7},
+    {"_FastSC_fast_pseudobulk_cpp", (DL_FUNC) &_FastSC_fast_pseudobulk_cpp, 8},
     {"_FastSC_fast_gene_cor_cpp", (DL_FUNC) &_FastSC_fast_gene_cor_cpp, 8},
     {"_FastSC_fast_snn_from_knn_cpp", (DL_FUNC) &_FastSC_fast_snn_from_knn_cpp, 4},
     {"_FastSC_fast_lisi_cpp", (DL_FUNC) &_FastSC_fast_lisi_cpp, 6},
+    {"_FastSC_fast_lisi_multi_cpp", (DL_FUNC) &_FastSC_fast_lisi_multi_cpp, 6},
+    {"_FastSC_fast_group_singletons_cpp", (DL_FUNC) &_FastSC_fast_group_singletons_cpp, 4},
     {"_FastSC_fast_louvain_cpp", (DL_FUNC) &_FastSC_fast_louvain_cpp, 8},
-    {"_FastSC_fast_harmony_cpp", (DL_FUNC) &_FastSC_fast_harmony_cpp, 19},
+    {"_FastSC_fast_mat_fingerprint_cpp", (DL_FUNC) &_FastSC_fast_mat_fingerprint_cpp, 3},
+    {"_FastSC_fast_harmony_cpp", (DL_FUNC) &_FastSC_fast_harmony_cpp, 20},
     {"_FastSC_fast_read_10x_headers_cpp", (DL_FUNC) &_FastSC_fast_read_10x_headers_cpp, 3},
-    {"_FastSC_fast_read_10x_matrices_cpp", (DL_FUNC) &_FastSC_fast_read_10x_matrices_cpp, 16},
+    {"_FastSC_fast_read_10x_matrices_cpp", (DL_FUNC) &_FastSC_fast_read_10x_matrices_cpp, 17},
     {"_FastSC_fast_fscr_has_zstd_cpp", (DL_FUNC) &_FastSC_fast_fscr_has_zstd_cpp, 0},
     {"_FastSC_fast_path_hash_cpp", (DL_FUNC) &_FastSC_fast_path_hash_cpp, 1},
+    {"_FastSC_fast_file_fingerprint_cpp", (DL_FUNC) &_FastSC_fast_file_fingerprint_cpp, 1},
     {"_FastSC_fast_fscr_write_meta_cpp", (DL_FUNC) &_FastSC_fast_fscr_write_meta_cpp, 2},
     {"_FastSC_fast_fscr_verify_meta_cpp", (DL_FUNC) &_FastSC_fast_fscr_verify_meta_cpp, 2},
-    {"_FastSC_fast_save_fscr_cpp", (DL_FUNC) &_FastSC_fast_save_fscr_cpp, 8},
+    {"_FastSC_fast_save_fscr_cpp", (DL_FUNC) &_FastSC_fast_save_fscr_cpp, 9},
     {"_FastSC_fast_read_fscr_cpp", (DL_FUNC) &_FastSC_fast_read_fscr_cpp, 4},
     {"_FastSC_fast_read_pipe_rds_cpp", (DL_FUNC) &_FastSC_fast_read_pipe_rds_cpp, 5},
     {"_FastSC_fast_write_pipe_rds_cpp", (DL_FUNC) &_FastSC_fast_write_pipe_rds_cpp, 6},

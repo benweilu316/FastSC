@@ -26,6 +26,21 @@
 //        zlib fallback when libzstd is unavailable (100% CRAN-safe).
 // ============================================================================
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#include <io.h>
+#ifdef ERROR
+#undef ERROR
+#endif
+#endif
+
 #include "fastsc_common.h"
 #include <zlib.h>
 #ifdef HAVE_LIBZSTD
@@ -45,6 +60,8 @@
 #include <unordered_map>
 #include <limits>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <sys/stat.h>
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -62,36 +79,151 @@ using namespace fastsc;
 
 namespace {
 
-constexpr size_t   FSCR_BLOCK_BYTES    = 8u << 20;  // 8 MiB per parallel chunk
-constexpr uint32_t FSCR_VERSION_V1     = 1u;
-constexpr uint32_t FSCR_VERSION_V2     = 2u;
-constexpr uint32_t FSCR_CODEC_ZSTD     = 1u;
-constexpr uint32_t FSCR_CODEC_ZLIB     = 2u;
-constexpr size_t   FSCR_IO_BUF_BYTES   = 4u << 20;  // 4 MiB stdio buffer
-constexpr size_t   FSCR_IO_CHUNK_BYTES = 64u << 20; // 64 MiB safe fread/fwrite loop
-constexpr int      FSCR_MAX_DEPTH      = 64;
-constexpr const char* FSCR2_TAG_ATTR   = ".__fastsc_fscr2_slab_id__";
-constexpr char     FSCM_MAGIC[8]       = {'F','S','C','M','0','0','0','1'};
-constexpr size_t   FSCM_FOOTER_BYTES   = 40u;
-constexpr size_t   FSCM_HASH_WINDOW    = 65536u;    // 64 KiB head + 64 KiB tail fingerprint
+constexpr size_t   FSCR_BLOCK_BYTES      = 8u << 20;  // 8 MiB per parallel chunk
+constexpr uint32_t FSCR_VERSION_V1       = 1u;
+constexpr uint32_t FSCR_VERSION_V2       = 2u;
+constexpr uint32_t FSCR_CODEC_ZSTD       = 1u;
+constexpr uint32_t FSCR_CODEC_ZLIB       = 2u;
+constexpr size_t   FSCR_IO_BUF_BYTES     = 4u << 20;  // 4 MiB stdio buffer
+constexpr size_t   FSCR_IO_CHUNK_BYTES   = 64u << 20; // 64 MiB safe fread/fwrite loop
+constexpr int      FSCR_MAX_DEPTH        = 64;
+constexpr const char* FSCR2_TAG_ATTR      = ".__fastsc_fscr2_slab_id__";
+constexpr const char* FSCR2_NONCE_ATTR    = ".__fastsc_fscr2_nonce__";
+constexpr const char* FSCR2_REFCOUNT_ATTR = ".__fastsc_fscr2_refcounts__";
+constexpr char     FSCM_MAGIC[8]         = {'F','S','C','M','0','0','0','2'};
+constexpr size_t   FSCM_FOOTER_BYTES     = 40u;
+constexpr size_t   FSCM_HASH_WINDOW      = 65536u;    // 64 KiB x 3 (head + mid + tail = 192 KiB)
 
 struct FileGuard {
   std::FILE* fp = nullptr;
   explicit FileGuard(std::FILE* f = nullptr) : fp(f) {}
-  ~FileGuard() { close(); }
-  void close() {
-    if (fp) { std::fclose(fp); fp = nullptr; }
+  ~FileGuard() noexcept { (void)close(); }
+  bool close() noexcept {
+    if (fp) {
+      std::FILE* f = fp;
+      fp = nullptr;
+      return std::fclose(f) == 0;
+    }
+    return true;
   }
   FileGuard(const FileGuard&) = delete;
   FileGuard& operator=(const FileGuard&) = delete;
 };
 
+struct TempFileGuard {
+  std::string path;
+  bool committed = false;
+  explicit TempFileGuard(std::string p = "") : path(std::move(p)) {}
+  ~TempFileGuard() noexcept {
+    if (!committed && !path.empty()) {
+      (void)std::remove(path.c_str());
+    }
+  }
+  void commit() noexcept { committed = true; }
+  TempFileGuard(const TempFileGuard&) = delete;
+  TempFileGuard& operator=(const TempFileGuard&) = delete;
+};
+
+struct ThreadJoinGuard {
+  std::thread* thr = nullptr;
+  std::atomic<bool>* cancel = nullptr;
+  explicit ThreadJoinGuard(std::thread& t, std::atomic<bool>* c = nullptr) noexcept
+    : thr(&t), cancel(c) {}
+  void join() noexcept {
+    if (thr && thr->joinable()) {
+      thr->join();
+    }
+  }
+  ~ThreadJoinGuard() noexcept {
+    if (cancel) cancel->store(true, std::memory_order_relaxed);
+    join();
+  }
+  ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+  ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+};
+
+inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) {
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(p[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+inline std::string make_unique_tmp_path(const std::string& target_file) {
+  static std::atomic<uint64_t> g_seq{0};
+  uint64_t seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  uint64_t pid = 0;
+#if defined(_WIN32)
+  pid = static_cast<uint64_t>(_getpid());
+#else
+  pid = static_cast<uint64_t>(::getpid());
+#endif
+  uint64_t rval = 0;
+  try {
+    std::random_device rd;
+    rval = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+  } catch (...) {
+    rval = 0;
+  }
+  rval ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  rval ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&target_file));
+
+  char suffix[96];
+  std::snprintf(suffix, sizeof(suffix), ".fastsc_tmp.%llu.%llu.%08llx",
+                static_cast<unsigned long long>(pid),
+                static_cast<unsigned long long>(seq),
+                static_cast<unsigned long long>(rval & 0xFFFFFFFFULL));
+
+  size_t slash = target_file.find_last_of("/\\");
+  std::string dir  = (slash == std::string::npos) ? std::string("") : target_file.substr(0, slash + 1);
+  std::string base = (slash == std::string::npos) ? target_file : target_file.substr(slash + 1);
+  if (base.size() + std::strlen(suffix) > 240) {
+    uint64_t bh = fnv1a_update(14695981039346656037ULL, base.data(), base.size());
+    char short_b[32];
+    std::snprintf(short_b, sizeof(short_b), ".fsc_%016llx", static_cast<unsigned long long>(bh));
+    return dir + short_b + suffix;
+  }
+  return dir + "." + base + suffix;
+}
+
+inline std::FILE* open_exclusive_tmp_stdio(const std::string& tmp_path, bool private_mode = false) {
+#if defined(__unix__) || defined(__APPLE__)
+  mode_t mode = private_mode ? static_cast<mode_t>(0600) : static_cast<mode_t>(0666);
+  int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
+  if (fd < 0) return nullptr;
+  std::FILE* fp = ::fdopen(fd, "wb");
+  if (!fp) {
+    ::close(fd);
+    (void)std::remove(tmp_path.c_str());
+    return nullptr;
+  }
+  return fp;
+#else
+  (void)private_mode;
+  return std::fopen(tmp_path.c_str(), "wb");
+#endif
+}
+
+inline bool atomic_replace_file(const std::string& tmp_path, const std::string& target_path) {
+#if defined(_WIN32)
+  if (MoveFileExA(tmp_path.c_str(), target_path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+    return true;
+  }
+  return false;
+#else
+  return ::rename(tmp_path.c_str(), target_path.c_str()) == 0;
+#endif
+}
+
 #if defined(__unix__) || defined(__APPLE__)
 struct FdGuard {
   int fd = -1;
   explicit FdGuard(int f = -1) : fd(f) {}
-  ~FdGuard() { close(); }
-  void close() {
+  ~FdGuard() noexcept { close(); }
+  void close() noexcept {
     if (fd >= 0) { ::close(fd); fd = -1; }
   }
   FdGuard(const FdGuard&) = delete;
@@ -137,58 +269,159 @@ inline bool fseek_u64(std::FILE* fp, int64_t off, int whence) {
 #endif
 }
 
-inline bool stat_file_meta(const std::string& path, uint64_t& size_out, int64_t& mtime_out) {
+inline bool stat_file_meta_full(const std::string& path,
+                                uint64_t& size_out,
+                                int64_t& mtime_ns_out,
+                                uint64_t& ino_out,
+                                uint64_t& dev_out) {
 #if defined(_WIN32)
-  struct _stat64 st;
-  if (_stat64(path.c_str(), &st) != 0) return false;
-  if ((st.st_mode & _S_IFREG) == 0) return false;
-  size_out  = static_cast<uint64_t>(st.st_size);
-  mtime_out = static_cast<int64_t>(st.st_mtime);
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+  ULARGE_INTEGER sz_u;
+  sz_u.LowPart  = fad.nFileSizeLow;
+  sz_u.HighPart = fad.nFileSizeHigh;
+  size_out = static_cast<uint64_t>(sz_u.QuadPart);
+  ULARGE_INTEGER mt_u;
+  mt_u.LowPart  = fad.ftLastWriteTime.dwLowDateTime;
+  mt_u.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+  mtime_ns_out = static_cast<int64_t>(mt_u.QuadPart);
+  ino_out = 0;
+  dev_out = 0;
   return true;
 #else
   struct stat st;
   if (::stat(path.c_str(), &st) != 0) return false;
   if (!S_ISREG(st.st_mode)) return false;
-  size_out  = static_cast<uint64_t>(st.st_size);
-  mtime_out = static_cast<int64_t>(st.st_mtime);
+  size_out = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+  mtime_ns_out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+  mtime_ns_out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+  ino_out = static_cast<uint64_t>(st.st_ino);
+  dev_out = static_cast<uint64_t>(st.st_dev);
   return true;
 #endif
 }
 
-inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) {
-  const uint8_t* p = static_cast<const uint8_t*>(data);
-  for (size_t i = 0; i < len; ++i) {
-    h ^= static_cast<uint64_t>(p[i]);
-    h *= 1099511628211ULL;
-  }
-  return h;
+inline bool stat_file_meta(const std::string& path, uint64_t& size_out, int64_t& mtime_ns_out) {
+  uint64_t ino = 0, dev = 0;
+  return stat_file_meta_full(path, size_out, mtime_ns_out, ino, dev);
 }
 
 inline bool compute_file_fingerprint(const std::string& path,
                                      uint64_t& size_out,
-                                     int64_t& mtime_out,
+                                     int64_t& mtime_ns_out,
                                      uint64_t& hash_out) {
-  if (!stat_file_meta(path, size_out, mtime_out)) return false;
-  FileGuard fg(std::fopen(path.c_str(), "rb"));
-  if (!fg.fp) return false;
+  uint64_t ino = 0, dev = 0;
+#if defined(__unix__) || defined(__APPLE__)
+  FdGuard fd_g(::open(path.c_str(), O_RDONLY));
+  if (fd_g.fd < 0) return false;
+  struct stat st;
+  if (::fstat(fd_g.fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  size_out = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+  mtime_ns_out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+  mtime_ns_out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+  ino = static_cast<uint64_t>(st.st_ino);
+  dev = static_cast<uint64_t>(st.st_dev);
+
   uint64_t h = 14695981039346656037ULL;
   h = fnv1a_update(h, &size_out, sizeof(size_out));
+  h = fnv1a_update(h, &mtime_ns_out, sizeof(mtime_ns_out));
+  h = fnv1a_update(h, &ino, sizeof(ino));
+  h = fnv1a_update(h, &dev, sizeof(dev));
+
   std::vector<uint8_t> buf(FSCM_HASH_WINDOW);
-  size_t head_n = static_cast<size_t>(std::min<uint64_t>(size_out, FSCM_HASH_WINDOW));
-  if (head_n > 0) {
-    if (std::fread(buf.data(), 1, head_n, fg.fp) != head_n) return false;
-    h = fnv1a_update(h, buf.data(), head_n);
-  }
-  if (size_out > FSCM_HASH_WINDOW) {
-    size_t tail_n = static_cast<size_t>(std::min<uint64_t>(size_out - head_n, FSCM_HASH_WINDOW));
-    if (tail_n > 0) {
-      if (!fseek_u64(fg.fp, static_cast<int64_t>(size_out - tail_n), SEEK_SET)) return false;
-      if (std::fread(buf.data(), 1, tail_n, fg.fp) != tail_n) return false;
-      h = fnv1a_update(h, buf.data(), tail_n);
+  if (size_out <= 3ULL * FSCM_HASH_WINDOW) {
+    // <= 192 KiB: hash 100% of file bytes (zero blind spots!)
+    uint64_t off = 0;
+    while (off < size_out) {
+      size_t take = static_cast<size_t>(std::min<uint64_t>(size_out - off, FSCM_HASH_WINDOW));
+      if (!pread_all(fd_g.fd, buf.data(), take, off)) return false;
+      h = fnv1a_update(h, buf.data(), take);
+      off += take;
     }
+  } else {
+    // > 192 KiB: sample head 64 KiB + center 64 KiB + tail 64 KiB (192 KiB total)
+    uint64_t mid_off = (size_out - FSCM_HASH_WINDOW) / 2ULL;
+    uint64_t tail_off = size_out - FSCM_HASH_WINDOW;
+    if (!pread_all(fd_g.fd, buf.data(), FSCM_HASH_WINDOW, 0)) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
+    if (!pread_all(fd_g.fd, buf.data(), FSCM_HASH_WINDOW, mid_off)) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
+    if (!pread_all(fd_g.fd, buf.data(), FSCM_HASH_WINDOW, tail_off)) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
   }
   hash_out = h;
   return true;
+#else
+  FileGuard fg(std::fopen(path.c_str(), "rb"));
+  if (!fg.fp) return false;
+#if defined(_WIN32)
+  HANDLE hFile = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(fg.fp)));
+  BY_HANDLE_FILE_INFORMATION bhfi;
+  if (hFile == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hFile, &bhfi)) return false;
+  if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+  ULARGE_INTEGER sz_u;
+  sz_u.LowPart  = bhfi.nFileSizeLow;
+  sz_u.HighPart = bhfi.nFileSizeHigh;
+  size_out = static_cast<uint64_t>(sz_u.QuadPart);
+  ULARGE_INTEGER mt_u;
+  mt_u.LowPart  = bhfi.ftLastWriteTime.dwLowDateTime;
+  mt_u.HighPart = bhfi.ftLastWriteTime.dwHighDateTime;
+  mtime_ns_out = static_cast<int64_t>(mt_u.QuadPart);
+  ino = (static_cast<uint64_t>(bhfi.nFileIndexHigh) << 32) | static_cast<uint64_t>(bhfi.nFileIndexLow);
+  dev = static_cast<uint64_t>(bhfi.dwVolumeSerialNumber);
+#else
+  if (!stat_file_meta_full(path, size_out, mtime_ns_out, ino, dev)) return false;
+#endif
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1a_update(h, &size_out, sizeof(size_out));
+  h = fnv1a_update(h, &mtime_ns_out, sizeof(mtime_ns_out));
+  h = fnv1a_update(h, &ino, sizeof(ino));
+  h = fnv1a_update(h, &dev, sizeof(dev));
+
+  std::vector<uint8_t> buf(FSCM_HASH_WINDOW);
+  if (size_out <= 3ULL * FSCM_HASH_WINDOW) {
+    uint64_t rem = size_out;
+    while (rem > 0) {
+      size_t take = static_cast<size_t>(std::min<uint64_t>(rem, FSCM_HASH_WINDOW));
+      if (std::fread(buf.data(), 1, take, fg.fp) != take) return false;
+      h = fnv1a_update(h, buf.data(), take);
+      rem -= take;
+    }
+  } else {
+    uint64_t mid_off  = (size_out - FSCM_HASH_WINDOW) / 2ULL;
+    uint64_t tail_off = size_out - FSCM_HASH_WINDOW;
+    if (std::fread(buf.data(), 1, FSCM_HASH_WINDOW, fg.fp) != FSCM_HASH_WINDOW) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
+    if (!fseek_u64(fg.fp, static_cast<int64_t>(mid_off), SEEK_SET)) return false;
+    if (std::fread(buf.data(), 1, FSCM_HASH_WINDOW, fg.fp) != FSCM_HASH_WINDOW) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
+    if (!fseek_u64(fg.fp, static_cast<int64_t>(tail_off), SEEK_SET)) return false;
+    if (std::fread(buf.data(), 1, FSCM_HASH_WINDOW, fg.fp) != FSCM_HASH_WINDOW) return false;
+    h = fnv1a_update(h, buf.data(), FSCM_HASH_WINDOW);
+  }
+  hash_out = h;
+  return true;
+#endif
+}
+
+inline std::string format_fingerprint_str(uint64_t sz, int64_t mtime_ns, uint64_t h) {
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "%llu:%lld:%016llx",
+                static_cast<unsigned long long>(sz),
+                static_cast<long long>(mtime_ns),
+                static_cast<unsigned long long>(h));
+  return std::string(buf);
 }
 
 inline void pack_fscm_footer(uint8_t out[FSCM_FOOTER_BYTES],
@@ -220,7 +453,9 @@ inline bool unpack_fscm_footer(const uint8_t buf[FSCM_FOOTER_BYTES],
 
 inline uint32_t host_is_little_endian() {
   uint16_t x = 1;
-  return (*reinterpret_cast<uint8_t*>(&x) == 1) ? 1u : 0u;
+  uint8_t b = 0;
+  std::memcpy(&b, &x, 1);
+  return (b == 1) ? 1u : 0u;
 }
 
 inline size_t sexp_elem_bytes(int sexp_type) {
@@ -370,6 +605,16 @@ void unserialize_toplevel_cb(void* data) {
   a->result = R_Unserialize(a->stream);
 }
 
+struct SerializeExecArg {
+  SEXP obj;
+  R_outpstream_t stream;
+};
+
+void serialize_toplevel_cb(void* data) {
+  auto* a = static_cast<SerializeExecArg*>(data);
+  R_Serialize(a->obj, a->stream);
+}
+
 int fscr_in_char(R_inpstream_t stream) {
   auto* r = static_cast<BlockReader*>(stream->data);
   uint8_t b = 0;
@@ -398,58 +643,88 @@ struct SlabDesc {
 struct SlabExtractCtx {
   size_t slab_min_bytes;
   SEXP tag_sym;
+  int32_t nonce_hi;
+  int32_t nonce_lo;
   Function fn_attributes;
   Function fn_slotNames;
   Function fn_getSlots;
+  Function fn_getClassDef;
+  Function fn_requireNS;
 
   std::vector<SEXP> slab_sexps;         // raw pointers valid while caller holds obj
   std::vector<Rcpp::RObject> slab_attrs_vec; // GC-safe preserved attribute lists
   std::vector<SlabDesc> descs;
+  std::vector<int> slab_ref_counts;
   std::unordered_map<SEXP, int> ptr_to_id;
   std::unordered_map<std::string, std::vector<std::pair<SEXP, std::string>>> s4_slot_cache;
 
   SlabExtractCtx(size_t min_bytes)
     : slab_min_bytes(min_bytes),
       tag_sym(Rf_install(FSCR2_TAG_ATTR)),
+      nonce_hi(0),
+      nonce_lo(0),
       fn_attributes(Environment::base_env()["attributes"]),
       fn_slotNames(Environment::namespace_env("methods")["slotNames"]),
-      fn_getSlots(Environment::namespace_env("methods")["getSlots"]) {}
+      fn_getSlots(Environment::namespace_env("methods")["getSlots"]),
+      fn_getClassDef(Environment::namespace_env("methods")["getClassDef"]),
+      fn_requireNS(Environment::base_env()["requireNamespace"]) {
+    uint64_t seed = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count()
+    ) ^ reinterpret_cast<uintptr_t>(this);
+    try {
+      std::random_device rd;
+      seed ^= (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {}
+    std::mt19937_64 rng(seed);
+    auto next_safe_i32 = [&]() -> int32_t {
+      uint32_t u = static_cast<uint32_t>(rng());
+      if (u == 0u || u == 0x80000000u) u ^= 0x5A3C1975u;
+      return static_cast<int32_t>(u);
+    };
+    nonce_hi = next_safe_i32();
+    nonce_lo = next_safe_i32();
+  }
 
   const std::vector<std::pair<SEXP, std::string>>& get_s4_slots(SEXP s4_obj) {
     SEXP cls_s = Rf_getAttrib(s4_obj, R_ClassSymbol);
     std::string cls_key = (TYPEOF(cls_s) == STRSXP && Rf_length(cls_s) > 0)
                             ? std::string(CHAR(STRING_ELT(cls_s, 0)))
                             : std::string("");
-    auto it = s4_slot_cache.find(cls_key);
+    SEXP pkg_s = Rf_isNull(cls_s) ? R_NilValue : Rf_getAttrib(cls_s, Rf_install("package"));
+    std::string pkg_key = (TYPEOF(pkg_s) == STRSXP && Rf_length(pkg_s) > 0)
+                            ? std::string(CHAR(STRING_ELT(pkg_s, 0)))
+                            : std::string("");
+    std::string cache_key = pkg_key.empty() ? cls_key : (pkg_key + "::" + cls_key);
+    auto it = s4_slot_cache.find(cache_key);
     if (it != s4_slot_cache.end()) return it->second;
 
     std::vector<std::pair<SEXP, std::string>> slots;
     if (!cls_key.empty()) {
       try {
-        CharacterVector gs = fn_getSlots(cls_key);
-        if (gs.hasAttribute("names")) {
-          CharacterVector nms = gs.attr("names");
-          slots.reserve(static_cast<size_t>(gs.size()));
-          for (R_xlen_t i = 0; i < gs.size(); ++i) {
-            std::string sn = as<std::string>(nms[i]);
-            std::string sc = as<std::string>(gs[i]);
-            slots.emplace_back(Rf_install(sn.c_str()), sc);
+        RObject cdef = pkg_key.empty() ? fn_getClassDef(cls_key) : fn_getClassDef(cls_key, _["package"] = pkg_key);
+        if (cdef.isNULL() && !pkg_key.empty()) {
+          LogicalVector loaded = fn_requireNS(pkg_key, _["quietly"] = true);
+          if (loaded.size() > 0 && loaded[0] == TRUE) {
+            cdef = fn_getClassDef(cls_key, _["package"] = pkg_key);
+          }
+        }
+        if (!cdef.isNULL()) {
+          CharacterVector gs = fn_getSlots(cdef);
+          if (gs.hasAttribute("names")) {
+            CharacterVector nms = gs.attr("names");
+            slots.reserve(static_cast<size_t>(gs.size()));
+            for (R_xlen_t i = 0; i < gs.size(); ++i) {
+              std::string sn = as<std::string>(nms[i]);
+              std::string sc = as<std::string>(gs[i]);
+              slots.emplace_back(Rf_install(sn.c_str()), sc);
+            }
           }
         }
       } catch (...) {
-        try {
-          CharacterVector nms = fn_slotNames(s4_obj);
-          slots.reserve(static_cast<size_t>(nms.size()));
-          for (R_xlen_t i = 0; i < nms.size(); ++i) {
-            std::string sn = as<std::string>(nms[i]);
-            slots.emplace_back(Rf_install(sn.c_str()), std::string("ANY"));
-          }
-        } catch (...) {
-          slots.clear();
-        }
+        slots.clear();
       }
     }
-    auto ins = s4_slot_cache.emplace(cls_key, std::move(slots));
+    auto ins = s4_slot_cache.emplace(cache_key, std::move(slots));
     return ins.first->second;
   }
 
@@ -480,8 +755,13 @@ struct SlabExtractCtx {
       Rf_setAttrib(ph, R_DimSymbol, zdim);
       UNPROTECT(1);
     }
-    SEXP id_s = PROTECT(Rf_ScalarInteger(slab_id));
+    SEXP id_s = PROTECT(Rf_allocVector(INTSXP, 3));
+    int* idp = INTEGER(id_s);
+    idp[0] = slab_id;
+    idp[1] = nonce_hi;
+    idp[2] = nonce_lo;
     Rf_setAttrib(ph, tag_sym, id_s);
+    slab_ref_counts[static_cast<size_t>(slab_id)]++;
     UNPROTECT(2);
     return ph;
   }
@@ -504,6 +784,7 @@ struct SlabExtractCtx {
     slab_sexps.push_back(x);
     slab_attrs_vec.push_back(attrs);
     descs.push_back(d);
+    slab_ref_counts.push_back(0);
     ptr_to_id[x] = id;
     return id;
   }
@@ -608,52 +889,145 @@ struct SlabRestoreCtx {
   SEXP tag_sym;
   SEXP slab_vecs; // VECSXP of fully populated + attributed R vectors
   int n_slabs;
+  bool has_nonce;
+  int32_t nonce_hi;
+  int32_t nonce_lo;
+  bool has_expected_refs;
+  std::vector<int> expected_refs;
+  std::vector<int> restored_refs;
+  bool s4_lookup_failed;
   Function fn_slotNames;
+  Function fn_getClassDef;
+  Function fn_requireNS;
+  Function fn_attributes;
   std::unordered_map<std::string, std::vector<SEXP>> s4_slot_cache;
 
-  SlabRestoreCtx(SEXP slabs)
+  SlabRestoreCtx(SEXP slabs, SEXP nonce_attr, SEXP refcount_attr)
     : tag_sym(Rf_install(FSCR2_TAG_ATTR)),
       slab_vecs(slabs),
       n_slabs(static_cast<int>(Rf_length(slabs))),
-      fn_slotNames(Environment::namespace_env("methods")["slotNames"]) {}
+      has_nonce(false),
+      nonce_hi(0),
+      nonce_lo(0),
+      has_expected_refs(false),
+      restored_refs(static_cast<size_t>(std::max(0, static_cast<int>(Rf_length(slabs)))), 0),
+      s4_lookup_failed(false),
+      fn_slotNames(Environment::namespace_env("methods")["slotNames"]),
+      fn_getClassDef(Environment::namespace_env("methods")["getClassDef"]),
+      fn_requireNS(Environment::base_env()["requireNamespace"]),
+      fn_attributes(Environment::base_env()["attributes"]) {
+    if (!Rf_isNull(nonce_attr) && TYPEOF(nonce_attr) == INTSXP && Rf_length(nonce_attr) == 2) {
+      has_nonce = true;
+      nonce_hi = INTEGER(nonce_attr)[0];
+      nonce_lo = INTEGER(nonce_attr)[1];
+    }
+    if (!Rf_isNull(refcount_attr) && TYPEOF(refcount_attr) == INTSXP &&
+        Rf_length(refcount_attr) == n_slabs) {
+      has_expected_refs = true;
+      expected_refs.resize(static_cast<size_t>(n_slabs));
+      const int* rp = INTEGER_RO(refcount_attr);
+      for (int k = 0; k < n_slabs; ++k) expected_refs[static_cast<size_t>(k)] = rp[k];
+    }
+  }
 
   const std::vector<SEXP>& get_s4_slots(SEXP s4_obj) {
     SEXP cls_s = Rf_getAttrib(s4_obj, R_ClassSymbol);
     std::string cls_key = (TYPEOF(cls_s) == STRSXP && Rf_length(cls_s) > 0)
                             ? std::string(CHAR(STRING_ELT(cls_s, 0)))
                             : std::string("");
-    auto it = s4_slot_cache.find(cls_key);
+    SEXP pkg_s = Rf_isNull(cls_s) ? R_NilValue : Rf_getAttrib(cls_s, Rf_install("package"));
+    std::string pkg_key = (TYPEOF(pkg_s) == STRSXP && Rf_length(pkg_s) > 0)
+                            ? std::string(CHAR(STRING_ELT(pkg_s, 0)))
+                            : std::string("");
+    std::string cache_key = pkg_key.empty() ? cls_key : (pkg_key + "::" + cls_key);
+    auto it = s4_slot_cache.find(cache_key);
     if (it != s4_slot_cache.end()) return it->second;
 
     std::vector<SEXP> syms;
     if (!cls_key.empty()) {
       try {
-        CharacterVector nms = fn_slotNames(s4_obj);
-        syms.reserve(static_cast<size_t>(nms.size()));
-        for (R_xlen_t i = 0; i < nms.size(); ++i) {
-          syms.push_back(Rf_install(as<std::string>(nms[i]).c_str()));
+        RObject cdef = pkg_key.empty() ? fn_getClassDef(cls_key) : fn_getClassDef(cls_key, _["package"] = pkg_key);
+        if (cdef.isNULL() && !pkg_key.empty()) {
+          LogicalVector loaded = fn_requireNS(pkg_key, _["quietly"] = true);
+          if (loaded.size() > 0 && loaded[0] == TRUE) {
+            cdef = fn_getClassDef(cls_key, _["package"] = pkg_key);
+          }
+        }
+        if (!cdef.isNULL()) {
+          CharacterVector nms = fn_slotNames(cdef);
+          syms.reserve(static_cast<size_t>(nms.size()));
+          for (R_xlen_t i = 0; i < nms.size(); ++i) {
+            syms.push_back(Rf_install(as<std::string>(nms[i]).c_str()));
+          }
+        } else {
+          // Fallback: inspect attributes directly via CRAN public base::attributes()
+          RObject attrs = fn_attributes(s4_obj);
+          if (!attrs.isNULL() && Rf_isNewList(attrs)) {
+            List al(attrs);
+            if (al.hasAttribute("names")) {
+              CharacterVector nms = al.attr("names");
+              for (R_xlen_t i = 0; i < nms.size(); ++i) {
+                std::string sn = as<std::string>(nms[i]);
+                if (sn != "class" && sn != ".S3Class") {
+                  syms.push_back(Rf_install(sn.c_str()));
+                }
+              }
+            }
+          }
         }
       } catch (...) {
+        s4_lookup_failed = true;
         syms.clear();
       }
     }
-    auto ins = s4_slot_cache.emplace(cls_key, std::move(syms));
+    auto ins = s4_slot_cache.emplace(cache_key, std::move(syms));
     return ins.first->second;
   }
 
   SEXP restore(SEXP x, int depth) {
     if (x == R_NilValue || depth > FSCR_MAX_DEPTH) return x;
 
-    // 1. Check sentinel tag on atomic vectors
+    // 1. Check sentinel tag on atomic vectors (strict placeholder validation!)
     int tp = TYPEOF(x);
     if (tp == REALSXP || tp == INTSXP || tp == LGLSXP || tp == RAWSXP) {
-      SEXP tag = Rf_getAttrib(x, tag_sym);
-      if (!Rf_isNull(tag) && TYPEOF(tag) == INTSXP && Rf_length(tag) == 1) {
-        int id = INTEGER(tag)[0];
-        if (id < 0 || id >= n_slabs) {
-          Rf_error("Corrupt FSCR v2 slab id (%d) out of range [0, %d)", id, n_slabs);
+      // Genuine FSCR v2 placeholders are ALWAYS zero-length non-object atomic vectors
+      if (Rf_xlength(x) == 0 && !Rf_isObject(x)) {
+        SEXP tag = Rf_getAttrib(x, tag_sym);
+        if (!Rf_isNull(tag) && TYPEOF(tag) == INTSXP) {
+          int tlen = Rf_length(tag);
+          bool matched = false;
+          int id = -1;
+          if (has_nonce) {
+            if (tlen == 3 &&
+                INTEGER(tag)[1] == nonce_hi &&
+                INTEGER(tag)[2] == nonce_lo) {
+              id = INTEGER(tag)[0];
+              matched = true;
+            }
+          } else {
+            // Backwards-compatible reader for legacy FSCR v2 files without nonce attribute
+            if (tlen == 1) {
+              id = INTEGER(tag)[0];
+              matched = true;
+            }
+          }
+          if (matched) {
+            if (id < 0 || id >= n_slabs) {
+              Rf_error("Corrupt FSCR v2 slab id (%d) out of range [0, %d)", id, n_slabs);
+            }
+            SEXP target = VECTOR_ELT(slab_vecs, id);
+            if (TYPEOF(target) != tp) {
+              if (!has_nonce) {
+                // Legacy file: type mismatch means user attribute collision, keep original untouched
+                return x;
+              }
+              Rf_error("Corrupt FSCR v2 slab %d type mismatch (placeholder=%d, slab=%d)",
+                       id, tp, TYPEOF(target));
+            }
+            restored_refs[static_cast<size_t>(id)]++;
+            return target;
+          }
         }
-        return VECTOR_ELT(slab_vecs, id);
       }
       return x;
     }
@@ -686,6 +1060,28 @@ struct SlabRestoreCtx {
     }
 
     return x;
+  }
+
+  void verify_complete(const std::string& file) const {
+    if (has_expected_refs) {
+      for (int k = 0; k < n_slabs; ++k) {
+        if (restored_refs[static_cast<size_t>(k)] != expected_refs[static_cast<size_t>(k)]) {
+          stop("Incomplete FSCR v2 restore for '%s': slab %d expected %d reference(s), restored %d%s",
+               file.c_str(), k,
+               expected_refs[static_cast<size_t>(k)],
+               restored_refs[static_cast<size_t>(k)],
+               s4_lookup_failed ? " (S4 class definition lookup failed)" : "");
+        }
+      }
+    } else if (n_slabs > 0) {
+      for (int k = 0; k < n_slabs; ++k) {
+        if (restored_refs[static_cast<size_t>(k)] <= 0) {
+          stop("Incomplete FSCR v2 restore for '%s': slab %d was never re-attached%s",
+               file.c_str(), k,
+               s4_lookup_failed ? " (S4 class definition lookup failed)" : "");
+        }
+      }
+    }
   }
 };
 
@@ -760,7 +1156,8 @@ void run_parallel_compress(const std::vector<CompressJob>& jobs,
 #endif
     {
       ZSTD_CCtx* cctx = ZSTD_createCCtx();
-      std::vector<uint8_t> scratch(ZSTD_compressBound(FSCR_BLOCK_BYTES));
+      std::vector<uint8_t> scratch;
+      if (cctx) scratch.resize(ZSTD_compressBound(FSCR_BLOCK_BYTES));
 #ifdef _OPENMP
       #pragma omp for schedule(dynamic, 1)
 #endif
@@ -769,6 +1166,10 @@ void run_parallel_compress(const std::vector<CompressJob>& jobs,
         size_t slen = jobs[idx].src_len;
         if (slen == 0) {
           comp_sizes[idx] = 0;
+          continue;
+        }
+        if (!cctx) {
+          errors[idx] = "ZSTD_createCCtx failed (out of memory)";
           continue;
         }
         size_t bound = ZSTD_compressBound(slen);
@@ -783,13 +1184,14 @@ void run_parallel_compress(const std::vector<CompressJob>& jobs,
         }
         if (prog) prog->add(static_cast<int64_t>(slen));
       }
-      ZSTD_freeCCtx(cctx);
+      if (cctx) ZSTD_freeCCtx(cctx);
     }
     for (size_t b = w0; b < w1; ++b) {
       if (!errors[b].empty()) {
         stop("FSCR compression error on block %zu: %s", b, errors[b].c_str());
       }
     }
+    if (prog) prog->render_current(nullptr, false);
   }
 #else
   codec_out = FSCR_CODEC_ZLIB;
@@ -830,6 +1232,7 @@ void run_parallel_compress(const std::vector<CompressJob>& jobs,
         stop("FSCR compression error on block %zu: %s", b, errors[b].c_str());
       }
     }
+    if (prog) prog->render_current(nullptr, false);
   }
 #endif
 }
@@ -843,67 +1246,86 @@ void run_parallel_decompress(const std::vector<DecompressJob>& jobs,
   if (n_jobs == 0) return;
   std::vector<std::string> errors(n_jobs);
   int T = effective_threads(std::min<int>(n_threads, std::max<int>(1, static_cast<int>(n_jobs))));
+  size_t wave_sz = std::max<size_t>(128, static_cast<size_t>(T) * 8);
 
   if (codec == FSCR_CODEC_ZSTD) {
 #ifdef HAVE_LIBZSTD
+    for (size_t w0 = 0; w0 < n_jobs; w0 += wave_sz) {
+      size_t w1 = std::min(n_jobs, w0 + wave_sz);
+      Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(T)
+      #pragma omp parallel num_threads(T)
 #endif
-    {
-      ZSTD_DCtx* dctx = ZSTD_createDCtx();
+      {
+        ZSTD_DCtx* dctx = ZSTD_createDCtx();
 #ifdef _OPENMP
-      #pragma omp for schedule(dynamic, 1)
+        #pragma omp for schedule(dynamic, 1)
 #endif
-      for (int64_t b = 0; b < static_cast<int64_t>(n_jobs); ++b) {
-        size_t idx = static_cast<size_t>(b);
-        if (jobs[idx].raw_len > 0) {
-          size_t dsz = ZSTD_decompressDCtx(dctx,
-                                           jobs[idx].dst_ptr, jobs[idx].raw_len,
-                                           jobs[idx].comp_ptr, jobs[idx].comp_len);
-          if (ZSTD_isError(dsz) || dsz != jobs[idx].raw_len) {
-            errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
+        for (int64_t b = static_cast<int64_t>(w0); b < static_cast<int64_t>(w1); ++b) {
+          size_t idx = static_cast<size_t>(b);
+          if (jobs[idx].raw_len > 0) {
+            if (!dctx) {
+              errors[idx] = "ZSTD_createDCtx failed (out of memory)";
+            } else {
+              size_t dsz = ZSTD_decompressDCtx(dctx,
+                                               jobs[idx].dst_ptr, jobs[idx].raw_len,
+                                               jobs[idx].comp_ptr, jobs[idx].comp_len);
+              if (ZSTD_isError(dsz) || dsz != jobs[idx].raw_len) {
+                errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
+              }
+            }
           }
+          if (prog) prog->add(static_cast<int64_t>(jobs[idx].comp_len));
         }
-        if (prog) prog->add(static_cast<int64_t>(jobs[idx].comp_len));
+        if (dctx) ZSTD_freeDCtx(dctx);
       }
-      ZSTD_freeDCtx(dctx);
+      for (size_t b = w0; b < w1; ++b) {
+        if (!errors[b].empty()) {
+          stop("FSCR decompression error on block %zu: %s", b, errors[b].c_str());
+        }
+      }
+      if (prog) prog->render_current(nullptr, false);
     }
 #else
     stop("File uses ZSTD FSCR codec, but FastSC was compiled without libzstd on this platform.");
 #endif
   } else if (codec == FSCR_CODEC_ZLIB) {
+    for (size_t w0 = 0; w0 < n_jobs; w0 += wave_sz) {
+      size_t w1 = std::min(n_jobs, w0 + wave_sz);
+      Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
+      #pragma omp parallel for schedule(dynamic, 1) num_threads(T)
 #endif
-    for (int64_t b = 0; b < static_cast<int64_t>(n_jobs); ++b) {
-      size_t idx = static_cast<size_t>(b);
-      if (jobs[idx].raw_len > 0) {
-        uLongf dlen = static_cast<uLongf>(jobs[idx].raw_len);
-        int rc = uncompress(jobs[idx].dst_ptr, &dlen,
-                            jobs[idx].comp_ptr, static_cast<uLong>(jobs[idx].comp_len));
-        if (rc != Z_OK || dlen != static_cast<uLongf>(jobs[idx].raw_len)) {
-          errors[idx] = "zlib uncompress error: " + std::to_string(rc);
+      for (int64_t b = static_cast<int64_t>(w0); b < static_cast<int64_t>(w1); ++b) {
+        size_t idx = static_cast<size_t>(b);
+        if (jobs[idx].raw_len > 0) {
+          uLongf dlen = static_cast<uLongf>(jobs[idx].raw_len);
+          int rc = uncompress(jobs[idx].dst_ptr, &dlen,
+                              jobs[idx].comp_ptr, static_cast<uLong>(jobs[idx].comp_len));
+          if (rc != Z_OK || dlen != static_cast<uLongf>(jobs[idx].raw_len)) {
+            errors[idx] = "zlib uncompress error: " + std::to_string(rc);
+          }
+        }
+        if (prog) prog->add(static_cast<int64_t>(jobs[idx].comp_len));
+      }
+      for (size_t b = w0; b < w1; ++b) {
+        if (!errors[b].empty()) {
+          stop("FSCR decompression error on block %zu: %s", b, errors[b].c_str());
         }
       }
-      if (prog) prog->add(static_cast<int64_t>(jobs[idx].comp_len));
+      if (prog) prog->render_current(nullptr, false);
     }
   } else {
     stop("Unknown FSCR codec id (%u) in: %s", codec, file.c_str());
-  }
-
-  for (size_t b = 0; b < n_jobs; ++b) {
-    if (!errors[b].empty()) {
-      stop("FSCR decompression error on block %zu: %s", b, errors[b].c_str());
-    }
   }
 }
 
 // ============================================================================
 // Wave-Pipelined Zero-Intermediate-Buffer Decompression (FSCR v2 turbo path!)
 //   * On Unix/macOS: Each OpenMP thread `pread()`s its 8 MiB block directly
+//     from the SINGLE already-open file descriptor (zero TOCTOU re-open!)
 //     into a tiny thread-local buffer and decompresses straight into the final
-//     R heap vector -> ZERO 3.8 GB comp_buf, 100% I/O + decompress + page-fault
-//     overlap on cold NFS AND 16-core page-cache bandwidth on warm cache!
+//     R heap vector.
 //   * On Windows: Reads one small wave (~128 blocks) at a time sequentially and
 //     decompresses in parallel -> still saves 3.5+ GB peak RAM + live progress!
 // ============================================================================
@@ -911,6 +1333,7 @@ void run_pipelined_decompress(const std::vector<StreamDecompressJob>& jobs,
                               uint32_t codec,
                               int n_threads,
                               const std::string& file,
+                              int unix_fd,
                               std::FILE* win_fp,
                               FastSCProgress* prog) {
   size_t n_jobs = jobs.size();
@@ -930,12 +1353,8 @@ void run_pipelined_decompress(const std::vector<StreamDecompressJob>& jobs,
 
 #if defined(__unix__) || defined(__APPLE__)
   (void)win_fp;
-  FdGuard fd_guard(::open(file.c_str(), O_RDONLY));
-  if (fd_guard.fd < 0) stop("Cannot open FSCR file for pread: %s", file.c_str());
-#if defined(POSIX_FADV_SEQUENTIAL)
-  (void)::posix_fadvise(fd_guard.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-  int fd = fd_guard.fd;
+  if (unix_fd < 0) stop("Invalid file descriptor for FSCR pread: %s", file.c_str());
+  int fd = unix_fd;
 
   for (size_t w0 = 0; w0 < n_jobs; w0 += wave_sz) {
     size_t w1 = std::min(n_jobs, w0 + wave_sz);
@@ -963,11 +1382,15 @@ void run_pipelined_decompress(const std::vector<StreamDecompressJob>& jobs,
         }
         if (codec == FSCR_CODEC_ZSTD) {
 #ifdef HAVE_LIBZSTD
-          size_t dsz = ZSTD_decompressDCtx(dctx,
-                                           job.dst_ptr, job.raw_len,
-                                           comp_scratch.data(), job.comp_len);
-          if (ZSTD_isError(dsz) || dsz != job.raw_len) {
-            errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
+          if (!dctx) {
+            errors[idx] = "ZSTD_createDCtx failed (out of memory)";
+          } else {
+            size_t dsz = ZSTD_decompressDCtx(dctx,
+                                             job.dst_ptr, job.raw_len,
+                                             comp_scratch.data(), job.comp_len);
+            if (ZSTD_isError(dsz) || dsz != job.raw_len) {
+              errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
+            }
           }
 #endif
         } else {
@@ -990,8 +1413,10 @@ void run_pipelined_decompress(const std::vector<StreamDecompressJob>& jobs,
         stop("FSCR decompression error on block %zu: %s", b, errors[b].c_str());
       }
     }
+    if (prog) prog->render_current(nullptr, false);
   }
 #else
+  (void)unix_fd;
   // Portable non-POSIX (Windows) wave-batched sequential read + parallel decompress
   std::vector<uint8_t> wave_buf;
   for (size_t w0 = 0; w0 < n_jobs; w0 += wave_sz) {
@@ -1024,7 +1449,7 @@ void run_pipelined_decompress(const std::vector<StreamDecompressJob>& jobs,
 
 // Legacy FSCR v1 reader (100% backwards-compatible with v1 files)
 SEXP read_fscr_v1(FileGuard& fg, uint32_t codec, int n_threads, const std::string& file,
-                  bool show_progress, const std::string& prog_label) {
+                  uint64_t fscr_file_size, bool show_progress, const std::string& prog_label) {
   std::FILE* fp = fg.fp;
   uint32_t n_blocks = 0;
   uint64_t tot_raw = 0;
@@ -1037,7 +1462,16 @@ SEXP read_fscr_v1(FileGuard& fg, uint32_t codec, int n_threads, const std::strin
     if (!read_all(fp, &comp_sizes[b], 8) || !read_all(fp, &raw_sizes[b], 8)) {
       stop("Truncated FSCR v1 block table in: %s", file.c_str());
     }
+    if (comp_sizes[b] > (std::numeric_limits<uint64_t>::max)() - tot_comp) {
+      stop("Corrupt FSCR v1 block table (size overflow) in: %s", file.c_str());
+    }
     tot_comp += comp_sizes[b];
+  }
+  int64_t payload_start = ftell_u64(fp);
+  if (payload_start < 0 ||
+      static_cast<uint64_t>(payload_start) > fscr_file_size ||
+      tot_comp > fscr_file_size - static_cast<uint64_t>(payload_start)) {
+    stop("Truncated FSCR v1 compressed payload in: %s", file.c_str());
   }
   FastSCProgress prog(prog_label, static_cast<int64_t>(tot_comp), show_progress,
                       true, "", 150, tot_comp >= (10ULL << 20));
@@ -1045,7 +1479,7 @@ SEXP read_fscr_v1(FileGuard& fg, uint32_t codec, int n_threads, const std::strin
   if (tot_comp > 0 && !read_all(fp, comp_buf.data(), static_cast<size_t>(tot_comp))) {
     stop("Truncated FSCR v1 compressed payload in: %s", file.c_str());
   }
-  fg.close();
+  (void)fg.close();
 
   std::vector<std::vector<uint8_t>> raw_blocks(n_blocks);
   std::vector<DecompressJob> jobs(n_blocks);
@@ -1070,7 +1504,11 @@ SEXP read_fscr_v1(FileGuard& fg, uint32_t codec, int n_threads, const std::strin
                   fscr_in_bytes,
                   nullptr,
                   R_NilValue);
-  SEXP out = R_Unserialize(&in_stream);
+  UnserializeExecArg uarg{&in_stream, R_NilValue};
+  if (R_ToplevelExec(unserialize_toplevel_cb, &uarg) != TRUE) {
+    stop("Corrupt FSCR v1 stream in: %s", file.c_str());
+  }
+  SEXP out = uarg.result;
   std::string done_msg = format_bytes(static_cast<double>(tot_comp)) + " -> " +
                          format_bytes(static_cast<double>(tot_raw));
   prog.finish(done_msg.c_str());
@@ -1143,22 +1581,39 @@ struct SubprocPipeReader {
   bool cleaned = false;
 
   SubprocPipeReader() : buf(FSCR_IO_BUF_BYTES), last_poll(std::chrono::steady_clock::now()) {}
-  ~SubprocPipeReader() { cleanup(true); }
+  ~SubprocPipeReader() noexcept {
+    int dummy = 0;
+    (void)cleanup(true, dummy);
+  }
 
-  int cleanup(bool force_kill) {
-    if (cleaned) return 0;
+  bool cleanup(bool force_kill, int& status_out) noexcept {
+    if (cleaned) {
+      status_out = saved_status;
+      return saved_wait_ok;
+    }
     cleaned = true;
     if (fd >= 0) { ::close(fd); fd = -1; }
     int status = 0;
+    bool ok = true;
     if (child_pid > 0) {
       if (force_kill) {
         (void)::kill(child_pid, SIGTERM);
       }
-      while (::waitpid(child_pid, &status, 0) < 0 && errno == EINTR) {}
+      pid_t wp = -1;
+      do {
+        wp = ::waitpid(child_pid, &status, 0);
+      } while (wp < 0 && errno == EINTR);
+      ok = (wp == child_pid);
       child_pid = -1;
     }
-    return status;
+    saved_status = status;
+    saved_wait_ok = ok;
+    status_out = status;
+    return ok;
   }
+
+  int saved_status = 0;
+  bool saved_wait_ok = true;
 
   void update_progress() {
     if (!prog) return;
@@ -1206,7 +1661,8 @@ struct SubprocPipeReader {
 
   inline int get_char() {
     if (pos >= len && !refill()) {
-      cleanup(false);
+      int dummy = 0;
+      (void)cleanup(false, dummy);
       Rf_error("Unexpected EOF while reading compressed RDS stream: %s", src_file.c_str());
     }
     return static_cast<int>(buf[pos++]);
@@ -1216,7 +1672,8 @@ struct SubprocPipeReader {
     uint8_t* out = static_cast<uint8_t*>(dst);
     while (n > 0) {
       if (pos >= len && !refill()) {
-        cleanup(false);
+        int dummy = 0;
+        (void)cleanup(false, dummy);
         Rf_error("Unexpected EOF while reading compressed RDS stream: %s", src_file.c_str());
       }
       size_t avail = len - pos;
@@ -1256,8 +1713,14 @@ struct SubprocPipeWriter {
   FastSCProgress* prog = nullptr;
   bool cleaned = false;
 
+  int saved_status = 0;
+  bool saved_wait_ok = true;
+
   SubprocPipeWriter() : buf(FSCR_IO_BUF_BYTES) {}
-  ~SubprocPipeWriter() { cleanup(true); }
+  ~SubprocPipeWriter() noexcept {
+    int dummy = 0;
+    (void)cleanup(true, dummy);
+  }
 
   bool flush_buf() {
     size_t off = 0;
@@ -1281,7 +1744,8 @@ struct SubprocPipeWriter {
       size_t space = buf.size() - len;
       if (space == 0) {
         if (!flush_buf()) {
-          cleanup(true);
+          int dummy = 0;
+          (void)cleanup(true, dummy);
           Rf_error("Write error on compressed RDS output pipe");
         }
         space = buf.size();
@@ -1294,17 +1758,28 @@ struct SubprocPipeWriter {
     }
   }
 
-  int cleanup(bool force_kill) {
-    if (cleaned) return 0;
+  bool cleanup(bool force_kill, int& status_out) noexcept {
+    if (cleaned) {
+      status_out = saved_status;
+      return saved_wait_ok;
+    }
     cleaned = true;
     if (fd >= 0) { ::close(fd); fd = -1; }
     int status = 0;
+    bool ok = true;
     if (child_pid > 0) {
       if (force_kill) (void)::kill(child_pid, SIGTERM);
-      while (::waitpid(child_pid, &status, 0) < 0 && errno == EINTR) {}
+      pid_t wp = -1;
+      do {
+        wp = ::waitpid(child_pid, &status, 0);
+      } while (wp < 0 && errno == EINTR);
+      ok = (wp == child_pid);
       child_pid = -1;
     }
-    return status;
+    saved_status = status;
+    saved_wait_ok = ok;
+    status_out = status;
+    return ok;
   }
 };
 
@@ -1334,7 +1809,7 @@ bool fast_fscr_has_zstd_cpp() {
 }
 
 // ============================================================================
-// 1b. Sidecar Cache Fingerprint & Verification Helpers (40B FSCM0001 Footer)
+// 1b. Sidecar Cache Fingerprint & Verification Helpers (40B FSCM0002 Footer)
 // ============================================================================
 // [[Rcpp::export]]
 std::string fast_path_hash_cpp(std::string path) {
@@ -1342,6 +1817,14 @@ std::string fast_path_hash_cpp(std::string path) {
   char hex[17];
   std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
   return std::string(hex);
+}
+
+// [[Rcpp::export]]
+std::string fast_file_fingerprint_cpp(std::string path) {
+  uint64_t sz = 0, h = 0;
+  int64_t mt_ns = 0;
+  if (!compute_file_fingerprint(path, sz, mt_ns, h)) return std::string("");
+  return format_fingerprint_str(sz, mt_ns, h);
 }
 
 // [[Rcpp::export]]
@@ -1357,11 +1840,25 @@ bool fast_fscr_write_meta_cpp(std::string fscr_file, std::string src_file) {
   if (!fg.fp) return false;
   bool ok = write_all(fg.fp, footer, FSCM_FOOTER_BYTES);
   if (std::fflush(fg.fp) != 0) ok = false;
+  if (!fg.close()) ok = false;
   return ok;
 }
 
 // [[Rcpp::export]]
 bool fast_fscr_verify_meta_cpp(std::string fscr_file, std::string src_file) {
+  uint8_t footer[FSCM_FOOTER_BYTES];
+#if defined(__unix__) || defined(__APPLE__)
+  FdGuard fd_g(::open(fscr_file.c_str(), O_RDONLY));
+  if (fd_g.fd < 0) return false;
+  struct stat st;
+  if (::fstat(fd_g.fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  uint64_t fscr_size = static_cast<uint64_t>(st.st_size);
+  if (fscr_size < 44ULL + FSCM_FOOTER_BYTES) return false;
+  char magic[4] = {0, 0, 0, 0};
+  if (!pread_all(fd_g.fd, magic, 4, 0) || std::memcmp(magic, "FSCR", 4) != 0) return false;
+  if (!pread_all(fd_g.fd, footer, FSCM_FOOTER_BYTES, fscr_size - FSCM_FOOTER_BYTES)) return false;
+  fd_g.close();
+#else
   uint64_t fscr_size = 0;
   int64_t fscr_mtime = 0;
   if (!stat_file_meta(fscr_file, fscr_size, fscr_mtime)) return false;
@@ -1372,21 +1869,21 @@ bool fast_fscr_verify_meta_cpp(std::string fscr_file, std::string src_file) {
   char magic[4] = {0, 0, 0, 0};
   if (!read_all(fg.fp, magic, 4) || std::memcmp(magic, "FSCR", 4) != 0) return false;
   if (!fseek_u64(fg.fp, static_cast<int64_t>(fscr_size - FSCM_FOOTER_BYTES), SEEK_SET)) return false;
-  uint8_t footer[FSCM_FOOTER_BYTES];
   if (!read_all(fg.fp, footer, FSCM_FOOTER_BYTES)) return false;
-  fg.close();
+  (void)fg.close();
+#endif
 
   uint64_t meta_size = 0, meta_hash = 0;
   int64_t meta_mtime = 0;
   if (!unpack_fscm_footer(footer, meta_size, meta_mtime, meta_hash)) return false;
 
-  // Fast stat check first (avoids touching src_file content on size/mtime mismatch)
+  // Fast stat check first (avoids touching src_file content on size/mtime_ns mismatch)
   uint64_t cur_size = 0;
   int64_t cur_mtime = 0;
   if (!stat_file_meta(src_file, cur_size, cur_mtime)) return false;
   if (cur_size != meta_size || cur_mtime != meta_mtime) return false;
 
-  // Verify head+tail 128 KiB FNV-1a fingerprint (<1 ms)
+  // Verify head+mid+tail 192 KiB + inode/dev FNV-1a fingerprint (<1 ms)
   uint64_t cur_hash = 0;
   if (!compute_file_fingerprint(src_file, cur_size, cur_mtime, cur_hash)) return false;
   return (cur_size == meta_size && cur_mtime == meta_mtime && cur_hash == meta_hash);
@@ -1403,8 +1900,24 @@ List fast_save_fscr_cpp(SEXP obj,
                         double slab_min_bytes = 1048576.0,
                         std::string meta_src_file = "",
                         bool show_progress = false,
-                        std::string prog_label = "saveRDS(FSCR)") {
+                        std::string prog_label = "saveRDS(FSCR)",
+                        std::string expected_src_fp = "") {
   size_t min_b = (slab_min_bytes > 0.0) ? static_cast<size_t>(slab_min_bytes) : (1u << 20);
+
+  // Pre-capture & validate source fingerprint before compression when writing sidecar cache
+  uint64_t pre_src_sz = 0, pre_src_h = 0;
+  int64_t pre_src_mt = 0;
+  std::string pre_src_fp;
+  if (!meta_src_file.empty()) {
+    if (!compute_file_fingerprint(meta_src_file, pre_src_sz, pre_src_mt, pre_src_h)) {
+      stop("Cannot fingerprint source file for FSCR cache: %s", meta_src_file.c_str());
+    }
+    pre_src_fp = format_fingerprint_str(pre_src_sz, pre_src_mt, pre_src_h);
+    if (!expected_src_fp.empty() && pre_src_fp != expected_src_fp) {
+      stop("Source file changed before FSCR cache write; aborting cache publish: %s",
+           meta_src_file.c_str());
+    }
+  }
 
   // Step 1: Build zero-copy shadow skeleton + collect raw pointers to >= min_b slabs
   SlabExtractCtx ctx(min_b);
@@ -1420,6 +1933,18 @@ List fast_save_fscr_cpp(SEXP obj,
   SET_VECTOR_ELT(pkg, 0, shadow);
   SET_VECTOR_ELT(pkg, 1, attrs_list);
 
+  // Attach file-level random nonce & per-slab expected reference counts to pkg envelope
+  SEXP nonce_vec = PROTECT(Rf_allocVector(INTSXP, 2));
+  INTEGER(nonce_vec)[0] = ctx.nonce_hi;
+  INTEGER(nonce_vec)[1] = ctx.nonce_lo;
+  Rf_setAttrib(pkg, Rf_install(FSCR2_NONCE_ATTR), nonce_vec);
+
+  SEXP ref_vec = PROTECT(Rf_allocVector(INTSXP, static_cast<R_xlen_t>(n_slabs)));
+  for (uint32_t k = 0; k < n_slabs; ++k) {
+    INTEGER(ref_vec)[k] = ctx.slab_ref_counts[k];
+  }
+  Rf_setAttrib(pkg, Rf_install(FSCR2_REFCOUNT_ATTR), ref_vec);
+
   // Step 2: Serialize lightweight skeleton (<0.5% of total bytes!) via native LE binary stream
   BlockWriter skel_writer;
   struct R_outpstream_st out_stream;
@@ -1432,7 +1957,7 @@ List fast_save_fscr_cpp(SEXP obj,
                    nullptr,
                    R_NilValue);
   R_Serialize(pkg, &out_stream);
-  UNPROTECT(3); // pkg, attrs_list, shadow
+  UNPROTECT(5); // ref_vec, nonce_vec, pkg, attrs_list, shadow
 
   // Step 3: Assemble unified zero-copy parallel compression jobs (skeleton + all slab chunks)
   uint32_t n_skel_blocks = static_cast<uint32_t>(skel_writer.blocks.size());
@@ -1487,11 +2012,15 @@ List fast_save_fscr_cpp(SEXP obj,
   skel_writer.blocks.clear();
   skel_writer.blocks.shrink_to_fit();
 
-  // Step 5: Fast buffered sequential file write via stdio (4 MiB buffer)
-  FileGuard fg(std::fopen(file.c_str(), "wb"));
-  if (!fg.fp) stop("Cannot open output file for writing: %s", file.c_str());
-  std::FILE* fp = fg.fp;
+  // Step 5: Atomic buffered write via same-directory unique temp file!
+  //   Destruction order guarantees: FileGuard closes BEFORE io_buf is freed,
+  //   and TempFileGuard removes temp file AFTER FileGuard closes on any error.
+  std::string tmp_path = make_unique_tmp_path(file);
+  TempFileGuard tmp_guard(tmp_path);
   std::vector<char> io_buf(FSCR_IO_BUF_BYTES);
+  FileGuard fg(open_exclusive_tmp_stdio(tmp_path, !meta_src_file.empty()));
+  if (!fg.fp) stop("Cannot open temporary output file for writing: %s", tmp_path.c_str());
+  std::FILE* fp = fg.fp;
   std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
 
   const char magic[4] = {'F', 'S', 'C', 'R'};
@@ -1537,23 +2066,33 @@ List fast_save_fscr_cpp(SEXP obj,
     comp_blocks[b].shrink_to_fit();
   }
 
-  // Optional 40-byte FSCM0001 verified sidecar cache footer
+  // Optional 40-byte FSCM0002 verified sidecar cache footer (using pre-verified fingerprint!)
   if (ok && !meta_src_file.empty()) {
-    uint64_t src_sz = 0, src_h = 0;
-    int64_t src_mt = 0;
-    if (compute_file_fingerprint(meta_src_file, src_sz, src_mt, src_h)) {
-      uint8_t footer[FSCM_FOOTER_BYTES];
-      pack_fscm_footer(footer, src_sz, src_mt, src_h);
-      ok = ok && write_all(fp, footer, FSCM_FOOTER_BYTES);
-      file_bytes += FSCM_FOOTER_BYTES;
-    } else {
-      ok = false;
+    uint8_t footer[FSCM_FOOTER_BYTES];
+    pack_fscm_footer(footer, pre_src_sz, pre_src_mt, pre_src_h);
+    ok = ok && write_all(fp, footer, FSCM_FOOTER_BYTES);
+    file_bytes += FSCM_FOOTER_BYTES;
+  }
+
+  if (ok && std::fflush(fp) != 0) ok = false;
+  if (!fg.close()) ok = false;
+  if (!ok) stop("Write error while flushing FSCR v2 file: %s", file.c_str());
+
+  // Re-verify source fingerprint AFTER write, BEFORE atomic publish (closes TOCTOU window!)
+  if (!meta_src_file.empty()) {
+    uint64_t post_sz = 0, post_h = 0;
+    int64_t post_mt = 0;
+    if (!compute_file_fingerprint(meta_src_file, post_sz, post_mt, post_h) ||
+        format_fingerprint_str(post_sz, post_mt, post_h) != pre_src_fp) {
+      stop("Source file changed during FSCR cache write; aborting cache publish: %s",
+           meta_src_file.c_str());
     }
   }
 
-  if (std::fflush(fp) != 0) ok = false;
-  fg.close();
-  if (!ok) stop("Write error while flushing FSCR v2 file: %s", file.c_str());
+  if (!atomic_replace_file(tmp_path, file)) {
+    stop("Failed to atomically replace output FSCR file: %s", file.c_str());
+  }
+  tmp_guard.commit();
 
   std::string done_msg = format_bytes(static_cast<double>(tot_raw_all)) + " -> " +
                          format_bytes(static_cast<double>(file_bytes)) +
@@ -1575,9 +2114,11 @@ List fast_save_fscr_cpp(SEXP obj,
 
 // ============================================================================
 // 3. 40-Core Direct-to-R-Heap Pipelined Binary RDS Reader ("FSCR" v1 & v2)
-//    v3.3.0 upgrade: Zero intermediate comp_buf! POSIX pread() + OpenMP wave
-//    overlap eliminates ~3.8 GB peak RAM, hides cold NFS decompression latency,
-//    hits 14+ GB/s warm page-cache throughput, and shows live console progress.
+//    v3.3.1 upgrade:
+//    - Single open file descriptor on Unix throughout fstat/header/table/slab
+//      reads (eliminates cross-version TOCTOU splice on concurrent replace!).
+//    - Zero Rprintf() calls while overlap background worker thread is active.
+//    - Overflow-checked header/table arithmetic & complete slab refcount check.
 // ============================================================================
 // [[Rcpp::export]]
 SEXP fast_read_fscr_cpp(std::string file,
@@ -1585,15 +2126,36 @@ SEXP fast_read_fscr_cpp(std::string file,
                         bool show_progress = false,
                         std::string prog_label = "readRDS(FSCR)") {
   uint64_t fscr_file_size = 0;
-  int64_t  fscr_mtime = 0;
+  std::vector<char> io_buf(FSCR_IO_BUF_BYTES);
+
+#if defined(__unix__) || defined(__APPLE__)
+  FdGuard main_fd(::open(file.c_str(), O_RDONLY));
+  if (main_fd.fd < 0) stop("Cannot open FSCR file: %s", file.c_str());
+  struct stat st_in;
+  if (::fstat(main_fd.fd, &st_in) != 0 || !S_ISREG(st_in.st_mode)) {
+    stop("FSCR path is not a regular file: %s", file.c_str());
+  }
+  fscr_file_size = static_cast<uint64_t>(st_in.st_size);
+#if defined(POSIX_FADV_SEQUENTIAL)
+  (void)::posix_fadvise(main_fd.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+  int dup_fd = ::dup(main_fd.fd);
+  if (dup_fd < 0) stop("Failed to dup() file descriptor for FSCR file: %s", file.c_str());
+  std::FILE* raw_fp = ::fdopen(dup_fd, "rb");
+  if (!raw_fp) {
+    ::close(dup_fd);
+    stop("Failed to fdopen() FSCR file: %s", file.c_str());
+  }
+  FileGuard fg(raw_fp);
+#else
+  int64_t fscr_mtime = 0;
   if (!stat_file_meta(file, fscr_file_size, fscr_mtime)) {
     stop("Cannot open FSCR file: %s", file.c_str());
   }
-
   FileGuard fg(std::fopen(file.c_str(), "rb"));
   if (!fg.fp) stop("Cannot open FSCR file: %s", file.c_str());
+#endif
   std::FILE* fp = fg.fp;
-  std::vector<char> io_buf(FSCR_IO_BUF_BYTES);
   std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
 
   char magic[4] = {0, 0, 0, 0};
@@ -1611,7 +2173,7 @@ SEXP fast_read_fscr_cpp(std::string file,
 
   // Full backwards compatibility with FSCR v1 files
   if (ver == FSCR_VERSION_V1) {
-    return read_fscr_v1(fg, codec, n_threads, file, show_progress, prog_label);
+    return read_fscr_v1(fg, codec, n_threads, file, fscr_file_size, show_progress, prog_label);
   }
   if (ver != FSCR_VERSION_V2) {
     stop("Unsupported FSCR version (%u) in: %s", ver, file.c_str());
@@ -1628,6 +2190,13 @@ SEXP fast_read_fscr_cpp(std::string file,
     stop("Truncated FSCR v2 header in: %s", file.c_str());
   }
 
+  // Sanity-check descriptor and block table sizes against file length before allocating
+  uint64_t table_bytes_min = static_cast<uint64_t>(n_slabs) * 32ULL +
+                             (static_cast<uint64_t>(n_skel_blocks) + static_cast<uint64_t>(n_slab_blocks)) * 16ULL;
+  if (table_bytes_min > fscr_file_size) {
+    stop("Corrupt FSCR v2 header (table exceeds file size) in: %s", file.c_str());
+  }
+
   std::vector<SlabDesc> descs(n_slabs);
   for (uint32_t k = 0; k < n_slabs; ++k) {
     auto& d = descs[k];
@@ -1640,7 +2209,10 @@ SEXP fast_read_fscr_cpp(std::string file,
       stop("Truncated FSCR v2 slab table in: %s", file.c_str());
     }
     size_t eb = sexp_elem_bytes(static_cast<int>(d.sexp_type));
-    if (eb == 0 || d.xlen * static_cast<uint64_t>(eb) != d.raw_bytes) {
+    if (eb == 0 ||
+        d.xlen > static_cast<uint64_t>((std::numeric_limits<R_xlen_t>::max)()) ||
+        d.xlen > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(eb) ||
+        d.xlen * static_cast<uint64_t>(eb) != d.raw_bytes) {
       stop("Corrupt FSCR v2 slab descriptor %u in: %s", k, file.c_str());
     }
     if (static_cast<uint64_t>(d.first_block) + static_cast<uint64_t>(d.num_blocks) > n_slab_blocks) {
@@ -1662,12 +2234,14 @@ SEXP fast_read_fscr_cpp(std::string file,
   }
 
   int64_t payload_start = ftell_u64(fp);
-  if (payload_start < 0 || static_cast<uint64_t>(payload_start) + tot_comp > fscr_file_size) {
+  if (payload_start < 0 ||
+      static_cast<uint64_t>(payload_start) > fscr_file_size ||
+      tot_comp > fscr_file_size - static_cast<uint64_t>(payload_start)) {
     stop("Truncated FSCR v2 compressed payload in: %s", file.c_str());
   }
 #if defined(__unix__) || defined(__APPLE__)
-  // Close stdio handle; POSIX path uses direct lock-free multi-threaded pread()!
-  fg.close();
+  // Close dup'd stdio handle; main_fd remains open on the exact same inode for lock-free pread()!
+  (void)fg.close();
 #endif
 
   // Pre-allocate ALL final R slab vectors on R main thread (<1 ms virtual allocation!)
@@ -1712,7 +2286,7 @@ SEXP fast_read_fscr_cpp(std::string file,
       uint32_t sb = d.first_block + j;
       size_t gb   = static_cast<size_t>(n_skel_blocks) + sb;
       size_t rlen = static_cast<size_t>(raw_sizes[gb]);
-      if (dst_off + rlen > d.raw_bytes) {
+      if (static_cast<uint64_t>(rlen) > d.raw_bytes - dst_off) {
         stop("Corrupt FSCR v2 slab chunk size overflow on slab %u", k);
       }
       slab_jobs.push_back({slab_file_offs[sb], static_cast<size_t>(comp_sizes[gb]),
@@ -1733,11 +2307,12 @@ SEXP fast_read_fscr_cpp(std::string file,
 
 #if defined(__unix__) || defined(__APPLE__)
   // TRUE CONCURRENT OVERLAP:
-  //   Stage A (~0.04s): Decompress lightweight skeleton blocks first
+  //   Stage A (~0.04s): Decompress lightweight skeleton blocks via main_fd
   //   Stage B: Launch background OpenMP team (T-1 cores, ZERO R API calls!) to
-  //            pread + ZSTD-decompress all 21+ GB slabs straight into R heap
+  //            pread(main_fd) + ZSTD-decompress slabs straight into R heap
   //            WHILE R main thread concurrently runs R_Unserialize(skeleton)!
-  //   Result: Cuts 2.5s serial skeleton bottleneck completely out of critical path!
+  //   Safety (v3.3.1): ZERO Rprintf() calls while bg_worker is active; RAII
+  //            ThreadJoinGuard guarantees bg_worker.join() on any unwind path!
   bool use_overlap = (!skel_jobs.empty() && !slab_jobs.empty() && T_eff >= 2);
   if (use_overlap) {
     if (codec != FSCR_CODEC_ZSTD && codec != FSCR_CODEC_ZLIB) {
@@ -1748,79 +2323,97 @@ SEXP fast_read_fscr_cpp(std::string file,
       stop("File uses ZSTD FSCR codec, but FastSC was compiled without libzstd on this platform.");
     }
 #endif
-    // Stage A: tiny skeleton blocks (~20 MB)
-    run_pipelined_decompress(skel_jobs, codec, T_eff, file, nullptr, &prog);
+    // Stage A: tiny skeleton blocks (~20 MB) on exact same main_fd
+    run_pipelined_decompress(skel_jobs, codec, T_eff, file, main_fd.fd, nullptr, &prog);
 
-    FdGuard fd_guard(::open(file.c_str(), O_RDONLY));
-    if (fd_guard.fd < 0) stop("Cannot open FSCR file for pread: %s", file.c_str());
-#if defined(POSIX_FADV_SEQUENTIAL)
-    (void)::posix_fadvise(fd_guard.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-    int fd_bg = fd_guard.fd;
+    int fd_bg = main_fd.fd;
     int T_bg = std::max(1, T_eff - 1);
     size_t n_sl = slab_jobs.size();
     std::vector<std::string> slab_errors(n_sl);
     std::atomic<int64_t> done_bytes(static_cast<int64_t>(skel_comp_bytes));
     std::atomic<bool> cancel_flag(false);
-    std::atomic<bool> worker_done(false);
+    std::mutex bg_mtx;
+    std::condition_variable bg_cv;
+    bool worker_done = false;
+    std::string bg_fatal_err;
 
     std::thread bg_worker([&]() {
+      try {
 #ifdef _OPENMP
-      #pragma omp parallel num_threads(T_bg)
+        #pragma omp parallel num_threads(T_bg)
 #endif
-      {
-        std::vector<uint8_t> comp_scratch(FSCR_BLOCK_BYTES + 65536u);
+        {
+          std::vector<uint8_t> comp_scratch(FSCR_BLOCK_BYTES + 65536u);
 #ifdef HAVE_LIBZSTD
-        ZSTD_DCtx* dctx = (codec == FSCR_CODEC_ZSTD) ? ZSTD_createDCtx() : nullptr;
+          ZSTD_DCtx* dctx = (codec == FSCR_CODEC_ZSTD) ? ZSTD_createDCtx() : nullptr;
 #endif
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 1)
+          #pragma omp for schedule(dynamic, 1)
 #endif
-        for (int64_t b = 0; b < static_cast<int64_t>(n_sl); ++b) {
-          if (cancel_flag.load(std::memory_order_relaxed)) continue;
-          size_t idx = static_cast<size_t>(b);
-          const auto& job = slab_jobs[idx];
-          if (job.raw_len == 0) continue;
-          if (comp_scratch.size() < job.comp_len) comp_scratch.resize(job.comp_len);
-          if (job.comp_len > 0 && !pread_all(fd_bg, comp_scratch.data(), job.comp_len, job.file_off)) {
-            slab_errors[idx] = "pread failed (truncated file or I/O error)";
-            cancel_flag.store(true, std::memory_order_relaxed);
-            continue;
-          }
-          if (codec == FSCR_CODEC_ZSTD) {
+          for (int64_t b = 0; b < static_cast<int64_t>(n_sl); ++b) {
+            if (cancel_flag.load(std::memory_order_relaxed)) continue;
+            size_t idx = static_cast<size_t>(b);
+            const auto& job = slab_jobs[idx];
+            if (job.raw_len == 0) continue;
+            if (comp_scratch.size() < job.comp_len) comp_scratch.resize(job.comp_len);
+            if (job.comp_len > 0 && !pread_all(fd_bg, comp_scratch.data(), job.comp_len, job.file_off)) {
+              slab_errors[idx] = "pread failed (truncated file or I/O error)";
+              cancel_flag.store(true, std::memory_order_relaxed);
+              continue;
+            }
+            if (codec == FSCR_CODEC_ZSTD) {
 #ifdef HAVE_LIBZSTD
-            size_t dsz = ZSTD_decompressDCtx(dctx,
-                                             job.dst_ptr, job.raw_len,
-                                             comp_scratch.data(), job.comp_len);
-            if (ZSTD_isError(dsz) || dsz != job.raw_len) {
-              slab_errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
-              cancel_flag.store(true, std::memory_order_relaxed);
-            }
+              if (!dctx) {
+                slab_errors[idx] = "ZSTD_createDCtx failed (out of memory)";
+                cancel_flag.store(true, std::memory_order_relaxed);
+              } else {
+                size_t dsz = ZSTD_decompressDCtx(dctx,
+                                                 job.dst_ptr, job.raw_len,
+                                                 comp_scratch.data(), job.comp_len);
+                if (ZSTD_isError(dsz) || dsz != job.raw_len) {
+                  slab_errors[idx] = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Decompressed size mismatch";
+                  cancel_flag.store(true, std::memory_order_relaxed);
+                }
+              }
 #endif
-          } else {
-            uLongf dlen = static_cast<uLongf>(job.raw_len);
-            int rc = uncompress(job.dst_ptr, &dlen,
-                                comp_scratch.data(), static_cast<uLong>(job.comp_len));
-            if (rc != Z_OK || dlen != static_cast<uLongf>(job.raw_len)) {
-              slab_errors[idx] = "zlib uncompress error: " + std::to_string(rc);
-              cancel_flag.store(true, std::memory_order_relaxed);
+            } else {
+              uLongf dlen = static_cast<uLongf>(job.raw_len);
+              int rc = uncompress(job.dst_ptr, &dlen,
+                                  comp_scratch.data(), static_cast<uLong>(job.comp_len));
+              if (rc != Z_OK || dlen != static_cast<uLongf>(job.raw_len)) {
+                slab_errors[idx] = "zlib uncompress error: " + std::to_string(rc);
+                cancel_flag.store(true, std::memory_order_relaxed);
+              }
             }
+            done_bytes.fetch_add(static_cast<int64_t>(job.comp_len), std::memory_order_relaxed);
           }
-          done_bytes.fetch_add(static_cast<int64_t>(job.comp_len), std::memory_order_relaxed);
+#ifdef HAVE_LIBZSTD
+          if (dctx) ZSTD_freeDCtx(dctx);
+#endif
         }
-#ifdef HAVE_LIBZSTD
-        if (dctx) ZSTD_freeDCtx(dctx);
-#endif
+      } catch (const std::exception& ex) {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        bg_fatal_err = ex.what();
+        cancel_flag.store(true, std::memory_order_relaxed);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        bg_fatal_err = "Unknown C++ exception in FSCR background slab decompressor";
+        cancel_flag.store(true, std::memory_order_relaxed);
       }
-      worker_done.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(bg_mtx);
+        worker_done = true;
+      }
+      bg_cv.notify_all();
     });
+    ThreadJoinGuard bg_guard(bg_worker, &cancel_flag);
 
     // Concurrently unserialize skeleton on R main thread inside R_ToplevelExec
-    // (guarantees zero longjmp past bg_worker.join() even on corrupt files!)
+    // Note: prog is deliberately NOT attached during bg_worker lifetime (zero Rprintf!)
     BlockReader reader;
     reader.blocks = &raw_skel_blocks;
-    reader.prog = &prog;
-    reader.ext_done = &done_bytes;
+    reader.prog = nullptr;
+    reader.ext_done = nullptr;
     struct R_inpstream_st in_stream;
     R_InitInPStream(&in_stream,
                     static_cast<R_pstream_data_t>(&reader),
@@ -1838,16 +2431,22 @@ SEXP fast_read_fscr_cpp(std::string file,
       cancel_flag.store(true, std::memory_order_relaxed);
     }
 
-    // Smoothly refresh progress on R main thread until background slab decompression finishes
-    while (!worker_done.load(std::memory_order_acquire)) {
-      prog.set(done_bytes.load(std::memory_order_relaxed), nullptr, false);
-      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    // Wait via condition variable (zero polling, zero Rprintf while bg_worker runs!), then join
+    {
+      std::unique_lock<std::mutex> lk(bg_mtx);
+      bg_cv.wait(lk, [&]() { return worker_done; });
     }
-    bg_worker.join();
-    fd_guard.close();
+    bg_guard.join();
+    main_fd.close();
+
+    // Now bg_worker is 100% joined -> safe to render progress and check interrupts!
+    prog.set(done_bytes.load(std::memory_order_relaxed), nullptr, true);
 
     if (unser_ok != TRUE) {
       stop("Corrupt FSCR v2 skeleton stream in: %s", file.c_str());
+    }
+    if (!bg_fatal_err.empty()) {
+      stop("FSCR background decompression error: %s", bg_fatal_err.c_str());
     }
     for (size_t b = 0; b < n_sl; ++b) {
       if (!slab_errors[b].empty()) {
@@ -1861,8 +2460,13 @@ SEXP fast_read_fscr_cpp(std::string file,
     all_jobs.reserve(skel_jobs.size() + slab_jobs.size());
     all_jobs.insert(all_jobs.end(), skel_jobs.begin(), skel_jobs.end());
     all_jobs.insert(all_jobs.end(), slab_jobs.begin(), slab_jobs.end());
-    run_pipelined_decompress(all_jobs, codec, n_threads, file, fg.fp, &prog);
-    fg.close();
+#if defined(__unix__) || defined(__APPLE__)
+    run_pipelined_decompress(all_jobs, codec, n_threads, file, main_fd.fd, nullptr, &prog);
+    main_fd.close();
+#else
+    run_pipelined_decompress(all_jobs, codec, n_threads, file, -1, fg.fp, &prog);
+    (void)fg.close();
+#endif
 
     BlockReader reader;
     reader.blocks = &raw_skel_blocks;
@@ -1874,7 +2478,11 @@ SEXP fast_read_fscr_cpp(std::string file,
                     fscr_in_bytes,
                     nullptr,
                     R_NilValue);
-    pkg_raii = Rcpp::RObject(R_Unserialize(&in_stream));
+    UnserializeExecArg uarg{&in_stream, R_NilValue};
+    if (R_ToplevelExec(unserialize_toplevel_cb, &uarg) != TRUE) {
+      stop("Corrupt FSCR v2 skeleton stream in: %s", file.c_str());
+    }
+    pkg_raii = Rcpp::RObject(uarg.result);
     pkg = SEXP(pkg_raii);
   }
 
@@ -1891,8 +2499,11 @@ SEXP fast_read_fscr_cpp(std::string file,
     }
   }
 
-  SlabRestoreCtx rctx(slab_vecs);
+  SEXP nonce_attr    = Rf_getAttrib(pkg, Rf_install(FSCR2_NONCE_ATTR));
+  SEXP refcount_attr = Rf_getAttrib(pkg, Rf_install(FSCR2_REFCOUNT_ATTR));
+  SlabRestoreCtx rctx(slab_vecs, nonce_attr, refcount_attr);
   SEXP final_obj = PROTECT(rctx.restore(skeleton, 0));
+  rctx.verify_complete(file);
   UNPROTECT(1);
 
   std::string done_msg = format_bytes(static_cast<double>(tot_comp)) + " -> " +
@@ -1906,6 +2517,8 @@ SEXP fast_read_fscr_cpp(std::string file,
 // 4. Direct-Pipe Streaming Standard Gzip / Zstd RDS Reader & Writer (Unix)
 //    Bypasses R's slow per-byte pipe() connection overhead with a 4 MiB C++
 //    buffer directly feeding R_Unserialize / R_Serialize + live exact progress!
+//    v3.3.1: R_ToplevelExec unwind safety, atomic temp-file writes, complete
+//    waitpid() & signal termination verification (zero leaked fds/zombies!).
 // ============================================================================
 // [[Rcpp::export]]
 SEXP fast_read_pipe_rds_cpp(std::string bin_path,
@@ -1972,14 +2585,31 @@ SEXP fast_read_pipe_rds_cpp(std::string bin_path,
                   pipe_in_bytes,
                   nullptr,
                   R_NilValue);
-  SEXP out = PROTECT(R_Unserialize(&in_stream));
+  UnserializeExecArg uarg{&in_stream, R_NilValue};
+  Rboolean unser_ok = R_ToplevelExec(unserialize_toplevel_cb, &uarg);
+  int status = 0;
+  if (unser_ok != TRUE) {
+    (void)reader.cleanup(true, status);
+    stop("Failed to deserialize compressed RDS stream via '%s': %s",
+         bin_path.c_str(), src_file.c_str());
+  }
+
+  SEXP out = PROTECT(uarg.result);
   reader.drain_trailing();
-  int status = reader.cleanup(false);
+  bool wait_ok = reader.cleanup(false, status);
   UNPROTECT(1);
 
-  if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+  if (!wait_ok) {
+    stop("waitpid() failed for decompressor '%s' while reading: %s",
+         bin_path.c_str(), src_file.c_str());
+  }
+  if (WIFSIGNALED(status)) {
+    stop("Decompressor '%s' terminated by signal %d while reading: %s",
+         bin_path.c_str(), WTERMSIG(status), src_file.c_str());
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     stop("Decompressor '%s' exited with code %d while reading: %s",
-         bin_path.c_str(), WEXITSTATUS(status), src_file.c_str());
+         bin_path.c_str(), WIFEXITED(status) ? WEXITSTATUS(status) : -1, src_file.c_str());
   }
   std::string done_msg = format_bytes(static_cast<double>(src_size)) + " -> " +
                          format_bytes(static_cast<double>(reader.uncomp_bytes));
@@ -1999,8 +2629,10 @@ List fast_write_pipe_rds_cpp(SEXP obj,
                              bool show_progress = false,
                              std::string prog_label = "saveRDS") {
 #if defined(__unix__) || defined(__APPLE__)
-  FdGuard out_fd(::open(out_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666));
-  if (out_fd.fd < 0) stop("Cannot open output file for writing: %s", out_file.c_str());
+  std::string tmp_path = make_unique_tmp_path(out_file);
+  TempFileGuard tmp_guard(tmp_path);
+  FdGuard out_fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666));
+  if (out_fd.fd < 0) stop("Cannot open temporary output file for writing: %s", tmp_path.c_str());
 
   std::vector<std::string> arg_store;
   arg_store.reserve(static_cast<size_t>(args.size()) + 1);
@@ -2052,12 +2684,37 @@ List fast_write_pipe_rds_cpp(SEXP obj,
                    pipe_out_bytes,
                    nullptr,
                    R_NilValue);
-  R_Serialize(obj, &out_stream);
-  bool flushed = writer.flush_buf();
-  int status = writer.cleanup(!flushed);
-  if (!flushed || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    stop("Compressor '%s' failed while writing: %s", bin_path.c_str(), out_file.c_str());
+  SerializeExecArg sarg{obj, &out_stream};
+  Rboolean ser_ok = R_ToplevelExec(serialize_toplevel_cb, &sarg);
+  int status = 0;
+  if (ser_ok != TRUE) {
+    (void)writer.cleanup(true, status);
+    stop("Failed to serialize R object into compressed stream via '%s': %s",
+         bin_path.c_str(), out_file.c_str());
   }
+  bool flushed = writer.flush_buf();
+  bool wait_ok = writer.cleanup(!flushed, status);
+  if (!flushed) {
+    stop("Pipe flush error while writing compressed RDS via '%s': %s",
+         bin_path.c_str(), out_file.c_str());
+  }
+  if (!wait_ok) {
+    stop("waitpid() failed for compressor '%s' while writing: %s",
+         bin_path.c_str(), out_file.c_str());
+  }
+  if (WIFSIGNALED(status)) {
+    stop("Compressor '%s' terminated by signal %d while writing: %s",
+         bin_path.c_str(), WTERMSIG(status), out_file.c_str());
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    stop("Compressor '%s' exited with code %d while writing: %s",
+         bin_path.c_str(), WIFEXITED(status) ? WEXITSTATUS(status) : -1, out_file.c_str());
+  }
+
+  if (!atomic_replace_file(tmp_path, out_file)) {
+    stop("Failed to atomically replace output RDS file: %s", out_file.c_str());
+  }
+  tmp_guard.commit();
 
   uint64_t out_sz = 0;
   int64_t out_mt = 0;
@@ -2169,6 +2826,8 @@ struct XdrSlabExtractCtx {
   Function fn_attributes;
   Function fn_slotNames;
   Function fn_getSlots;
+  Function fn_getClassDef;
+  Function fn_requireNS;
   std::vector<XdrSlabEntry> entries;
   std::unordered_map<std::string, std::vector<std::pair<SEXP, std::string>>> s4_slot_cache;
 
@@ -2176,7 +2835,9 @@ struct XdrSlabExtractCtx {
     : slab_min_bytes(min_b),
       fn_attributes(Environment::base_env()["attributes"]),
       fn_slotNames(Environment::namespace_env("methods")["slotNames"]),
-      fn_getSlots(Environment::namespace_env("methods")["getSlots"]) {
+      fn_getSlots(Environment::namespace_env("methods")["getSlots"]),
+      fn_getClassDef(Environment::namespace_env("methods")["getClassDef"]),
+      fn_requireNS(Environment::base_env()["requireNamespace"]) {
     uint64_t t_seed = static_cast<uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch().count()
     ) ^ reinterpret_cast<uintptr_t>(this);
@@ -2190,32 +2851,39 @@ struct XdrSlabExtractCtx {
     std::string cls_key = (TYPEOF(cls_s) == STRSXP && Rf_length(cls_s) > 0)
                             ? std::string(CHAR(STRING_ELT(cls_s, 0)))
                             : std::string("");
-    auto it = s4_slot_cache.find(cls_key);
+    SEXP pkg_s = Rf_isNull(cls_s) ? R_NilValue : Rf_getAttrib(cls_s, Rf_install("package"));
+    std::string pkg_key = (TYPEOF(pkg_s) == STRSXP && Rf_length(pkg_s) > 0)
+                            ? std::string(CHAR(STRING_ELT(pkg_s, 0)))
+                            : std::string("");
+    std::string cache_key = pkg_key.empty() ? cls_key : (pkg_key + "::" + cls_key);
+    auto it = s4_slot_cache.find(cache_key);
     if (it != s4_slot_cache.end()) return it->second;
     std::vector<std::pair<SEXP, std::string>> slots;
     if (!cls_key.empty()) {
       try {
-        CharacterVector gs = fn_getSlots(cls_key);
-        if (gs.hasAttribute("names")) {
-          CharacterVector nms = gs.attr("names");
-          slots.reserve(static_cast<size_t>(gs.size()));
-          for (R_xlen_t i = 0; i < gs.size(); ++i) {
-            slots.emplace_back(Rf_install(as<std::string>(nms[i]).c_str()),
-                               as<std::string>(gs[i]));
+        RObject cdef = pkg_key.empty() ? fn_getClassDef(cls_key) : fn_getClassDef(cls_key, _["package"] = pkg_key);
+        if (cdef.isNULL() && !pkg_key.empty()) {
+          LogicalVector loaded = fn_requireNS(pkg_key, _["quietly"] = true);
+          if (loaded.size() > 0 && loaded[0] == TRUE) {
+            cdef = fn_getClassDef(cls_key, _["package"] = pkg_key);
+          }
+        }
+        if (!cdef.isNULL()) {
+          CharacterVector gs = fn_getSlots(cdef);
+          if (gs.hasAttribute("names")) {
+            CharacterVector nms = gs.attr("names");
+            slots.reserve(static_cast<size_t>(gs.size()));
+            for (R_xlen_t i = 0; i < gs.size(); ++i) {
+              slots.emplace_back(Rf_install(as<std::string>(nms[i]).c_str()),
+                                 as<std::string>(gs[i]));
+            }
           }
         }
       } catch (...) {
-        try {
-          CharacterVector nms = fn_slotNames(s4_obj);
-          for (R_xlen_t i = 0; i < nms.size(); ++i) {
-            slots.emplace_back(Rf_install(as<std::string>(nms[i]).c_str()), std::string("ANY"));
-          }
-        } catch (...) {
-          slots.clear();
-        }
+        slots.clear();
       }
     }
-    auto ins = s4_slot_cache.emplace(cls_key, std::move(slots));
+    auto ins = s4_slot_cache.emplace(cache_key, std::move(slots));
     return ins.first->second;
   }
 
@@ -2435,6 +3103,12 @@ struct LibdeflatePool {
   LibdeflatePool(int n, int lvl) : comps(static_cast<size_t>(n), nullptr) {
     for (int i = 0; i < n; ++i) comps[static_cast<size_t>(i)] = libdeflate_alloc_compressor(lvl);
   }
+  bool all_valid() const noexcept {
+    for (auto* c : comps) {
+      if (!c) return false;
+    }
+    return !comps.empty();
+  }
   ~LibdeflatePool() {
     for (auto* c : comps) {
       if (c) libdeflate_free_compressor(c);
@@ -2465,6 +3139,7 @@ inline bool compress_gzip_member(const uint8_t* src,
 #endif
 ) {
 #ifdef HAVE_LIBDEFLATE
+  if (!ld_comp) return false;
   size_t bound = libdeflate_gzip_compress_bound(ld_comp, slen);
   out.resize(bound);
   size_t csz = libdeflate_gzip_compress(ld_comp, src, slen, out.data(), bound);
@@ -2710,10 +3385,15 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   }
   if (cursor < slen) push_skel_range(cursor, slen);
 
-  // Step 5: Open output file & compress + write in double-buffered parallel waves!
-  FileGuard fg(std::fopen(file.c_str(), "wb"));
-  if (!fg.fp) stop("Cannot open output file for writing: %s", file.c_str());
+  // Step 5: Atomic temp-file write + double-buffered parallel waves!
+  //   Strict RAII destruction order (reverse of declaration):
+  //     writer_guard (joins writer_thr) -> writer_thr -> write_ok -> prev_wave_out
+  //     -> fg (closes FILE*) -> io_buf (freed AFTER fclose) -> tmp_guard (unlinks tmp on error)
+  std::string tmp_path = make_unique_tmp_path(file);
+  TempFileGuard tmp_guard(tmp_path);
   std::vector<char> io_buf(FSCR_IO_BUF_BYTES);
+  FileGuard fg(open_exclusive_tmp_stdio(tmp_path, false));
+  if (!fg.fp) stop("Cannot open temporary output file for writing: %s", tmp_path.c_str());
   std::setvbuf(fg.fp, io_buf.data(), _IOFBF, io_buf.size());
 
   int T = effective_threads(std::min<int>(n_threads, std::max<int>(1, static_cast<int>(jobs.size()))));
@@ -2723,6 +3403,9 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
   // Pre-allocate thread-local compressor pool & scratch buffers ONCE across all waves!
 #ifdef HAVE_LIBDEFLATE
   LibdeflatePool ld_pool(T, comp_lvl);
+  if (!ld_pool.all_valid()) {
+    stop("libdeflate_alloc_compressor failed (out of memory)");
+  }
 #endif
   std::vector<std::vector<uint8_t>> xdr_pool(static_cast<size_t>(T));
   for (int t = 0; t < T; ++t) xdr_pool[static_cast<size_t>(t)].resize(GZ_CHUNK_BYTES + 32u);
@@ -2732,14 +3415,13 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
 
   uint64_t out_file_bytes = 0;
   std::vector<std::vector<uint8_t>> prev_wave_out;
-  std::thread writer_thr;
   std::atomic<bool> write_ok(true);
+  std::thread writer_thr;
+  ThreadJoinGuard writer_guard(writer_thr);
 
   auto join_writer = [&]() {
-    if (writer_thr.joinable()) {
-      writer_thr.join();
-      prev_wave_out.clear();
-    }
+    writer_guard.join();
+    prev_wave_out.clear();
   };
 
   size_t n_jobs = jobs.size();
@@ -2749,7 +3431,7 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
     std::vector<std::vector<uint8_t>> cur_out(wcnt);
     std::atomic<bool> comp_ok(true);
 
-    // Parallel AVX-512 bswap + libdeflate RFC 1952 gzip compression across all T cores
+    // Parallel bswap (strict-aliasing & alignment safe via memcpy!) + libdeflate RFC 1952 gzip
 #ifdef _OPENMP
     #pragma omp parallel num_threads(T)
 #endif
@@ -2759,9 +3441,10 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
 #else
       int tid = 0;
 #endif
-      auto& xdr_buf = xdr_pool[static_cast<size_t>(tid)];
+      size_t slot = (tid >= 0 && tid < T) ? static_cast<size_t>(tid) : 0u;
+      auto& xdr_buf = xdr_pool[slot];
 #ifdef HAVE_LIBDEFLATE
-      struct libdeflate_compressor* ld = ld_pool.comps[static_cast<size_t>(tid)];
+      struct libdeflate_compressor* ld = ld_pool.comps[slot];
 #else
       void* ld = nullptr;
 #endif
@@ -2784,15 +3467,25 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
             dst += jb.hdr_len;
           }
           if (jb.sexp_type == REALSXP && host_is_little_endian()) {
-            const uint64_t* sp = reinterpret_cast<const uint64_t*>(jb.ptr);
-            uint64_t* dp = reinterpret_cast<uint64_t*>(dst);
+            const uint8_t* sp = jb.ptr;
+            uint8_t* dp = dst;
             size_t n_el = jb.byte_len / 8;
-            for (size_t e = 0; e < n_el; ++e) dp[e] = to_be64(sp[e]);
+            for (size_t e = 0; e < n_el; ++e) {
+              uint64_t v = 0;
+              std::memcpy(&v, sp + e * 8, 8);
+              v = to_be64(v);
+              std::memcpy(dp + e * 8, &v, 8);
+            }
           } else if (jb.sexp_type == INTSXP && host_is_little_endian()) {
-            const uint32_t* sp = reinterpret_cast<const uint32_t*>(jb.ptr);
-            uint32_t* dp = reinterpret_cast<uint32_t*>(dst);
+            const uint8_t* sp = jb.ptr;
+            uint8_t* dp = dst;
             size_t n_el = jb.byte_len / 4;
-            for (size_t e = 0; e < n_el; ++e) dp[e] = to_be32(sp[e]);
+            for (size_t e = 0; e < n_el; ++e) {
+              uint32_t v = 0;
+              std::memcpy(&v, sp + e * 4, 4);
+              v = to_be32(v);
+              std::memcpy(dp + e * 4, &v, 4);
+            }
           } else {
             std::memcpy(dst, jb.ptr, jb.byte_len);
           }
@@ -2807,35 +3500,44 @@ List fast_save_gzip_parallel_cpp(SEXP obj,
 
     // Wait for previous wave's disk flush, then hand off current wave to writer thread!
     join_writer();
-    if (!comp_ok.load()) {
-      fg.close();
+    if (!comp_ok.load(std::memory_order_relaxed)) {
+      (void)fg.close();
       stop("Parallel gzip compression error while writing: %s", file.c_str());
     }
-    if (!write_ok.load()) {
-      fg.close();
+    if (!write_ok.load(std::memory_order_relaxed)) {
+      (void)fg.close();
       stop("Disk write error while writing gzip RDS: %s", file.c_str());
     }
-    // Check user interrupt safely after writer thread joined & outside OpenMP!
-    Rcpp::checkUserInterrupt();
+    // Check user interrupt & render progress safely after writer thread joined & outside OpenMP!
+    prog.render_current(nullptr, true);
 
     for (const auto& v : cur_out) out_file_bytes += static_cast<uint64_t>(v.size());
     prev_wave_out = std::move(cur_out);
     std::FILE* fp_w = fg.fp;
     writer_thr = std::thread([fp_w, &prev_wave_out, &write_ok]() {
-      for (const auto& v : prev_wave_out) {
-        if (!v.empty() && !write_all(fp_w, v.data(), v.size())) {
-          write_ok.store(false, std::memory_order_relaxed);
-          return;
+      try {
+        for (const auto& v : prev_wave_out) {
+          if (!v.empty() && !write_all(fp_w, v.data(), v.size())) {
+            write_ok.store(false, std::memory_order_relaxed);
+            return;
+          }
         }
+      } catch (...) {
+        write_ok.store(false, std::memory_order_relaxed);
       }
     });
   }
 
   join_writer();
-  bool ok = write_ok.load();
+  bool ok = write_ok.load(std::memory_order_relaxed);
   if (ok && std::fflush(fg.fp) != 0) ok = false;
-  fg.close();
+  if (!fg.close()) ok = false;
   if (!ok) stop("Disk write error while flushing gzip RDS: %s", file.c_str());
+
+  if (!atomic_replace_file(tmp_path, file)) {
+    stop("Failed to atomically replace output gzip RDS file: %s", file.c_str());
+  }
+  tmp_guard.commit();
 
   auto t_s4 = std::chrono::steady_clock::now();
   std::string done_msg = format_bytes(static_cast<double>(total_raw_bytes)) + " -> " +
