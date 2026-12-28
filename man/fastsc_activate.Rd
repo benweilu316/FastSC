@@ -41,24 +41,17 @@ Covers all \strong{13 verified drop-in families}:
 clean R session can \code{base::readRDS()} it; pass \code{compress = "fastsc"} or set
 \code{options(fastsc.saveRDS_format = "fastsc")} for 40-core zero-copy FSCR v2),
 \code{Read10X()} (C++17 \code{libdeflate}/zlib reader with \code{.zip} support).
-\item \strong{Dimensionality Reduction & Integration}: \code{RunPCA()} (zero-dense SVD +
-FWL regression), \code{RunHarmony()} (24-core native FastHarmony2).
+\item \strong{Dimensionality Reduction & Integration}: \code{RunPCA()} (zero-dense SVD),
+\code{RunHarmony()} (native OpenMP FastHarmony2).
 \item \strong{Graph, Clustering & UMAP}: \code{FindNeighbors()} (40-core HNSW + Jaccard SNN
-with zero-redundant KNN caching), \code{FindClusters()} (native C++17 OpenMP CSR
-Louvain + parallel C-igraph Leiden), \code{RunUMAP()} (40-core HNSW + parallel \code{uwot} SGD).
+with verified full-matrix KNN caching), \code{FindClusters()} (native C++17 OpenMP
+shared-CSR Louvain + fork-safe C-igraph Leiden with C++ exact GroupSingletons),
+\code{RunUMAP()} (40-core HNSW + parallel \code{uwot} SGD).
 \item \strong{DE, Scoring & Pseudobulk}: \code{FindMarkers()}, \code{FindAllMarkers()},
 \code{AddModuleScore()}, \code{AddModuleScore_UCell()}, \code{ScoreSignatures_UCell()},
 and \code{AggregateExpression()}.
 }
 
-Order-independent: \code{fastsc_activate()} registers lightweight package attach
-hooks for \code{SeuratObject}, \code{Seurat}, \code{harmony}, and \code{UCell}, so it stays active
-at \code{pos = 2} whether called \strong{before} or \strong{after} \code{library(Seurat)}
-(including inside \verb{~/.Rprofile} for automatic session-wide deployment).
-
-Any unsupported arguments (e.g., \code{test.use = "MAST"}, \code{latent.vars},
-\code{compress = "gzip"}, multi-modal CITE-seq \code{Read10X}, \code{approx = FALSE},
-\code{densmap = TRUE}, \code{return.model = TRUE}, or \code{algorithm = 3} SLM) transparently
-fall back to the original package function without error. Call
-\code{\link[=fastsc_deactivate]{fastsc_deactivate()}} at any time to restore default behavior.
+Saves pre-existing BLAS/OpenMP/RcppParallel thread settings on activation and
+restores them completely on \code{\link[=fastsc_deactivate]{fastsc_deactivate()}}.
 }

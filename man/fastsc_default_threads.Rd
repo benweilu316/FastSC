@@ -13,7 +13,8 @@ fastsc_default_threads(max_threads = NULL)
 Integer thread count (\verb{>= 1L}).
 }
 \description{
-Determines an optimal OpenMP thread budget from available logical cores and
-current system 1-minute load average. Reserves a small headroom for OS tasks
-while utilizing up to ~85\% of logical CPUs when the machine is idle.
+Determines an optimal OpenMP thread budget from available logical cores,
+container/scheduler quotas (\code{OMP_THREAD_LIMIT}, \code{SLURM_CPUS_PER_TASK},
+cgroup CPU quotas), and current system 1-minute load average. Reserves small
+headroom for OS tasks without oversubscribing small-core containers.
 }

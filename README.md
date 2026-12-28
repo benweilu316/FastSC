@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 4.0.0](https://img.shields.io/badge/Version-4.0.0-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.1](https://img.shields.io/badge/Version-4.0.1-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,12 @@
 *(Verified on 49k, 217k, 434k [44-sample], and 1.18M [165-sample, 2.86B non-zeros] human single-cell cohorts plus 739M FASTQ reads on a 24-physical-core / 48-thread Intel Xeon Gold 6126 CPU server — zero GPU required, zero dense coercion, zero downsampling.)*
 
 ---
+
+## v4.0.1 compatibility fixes
+
+This patch reduces rounding error in SCT residual variance on platforms where `long double` has the same precision as `double`. Unix RDS pipes now launch external codecs with `posix_spawn` and check their exit status. The serialization tests compare `ascii = NA` against the running version of `base::saveRDS()`, including errors. The patch also updates argument documentation and CI dependencies.
+
+The performance results below cover v4.0.0 and earlier releases.
 
 ## What Is New in v4.0.0? (3 Lossless Exact Engines: OpenMP TRLM UMAP Spectral Init + Native CSR Exact Traag Leiden + Single-File Self-Indexed Standard Gzip RDS)
 

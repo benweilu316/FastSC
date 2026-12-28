@@ -91,6 +91,8 @@ fastsc_read_10x <- function(path,
 #'   (default `2e9`, safely below R's 32-bit `2^31 - 1` sparse index limit).
 #' @param return_seurat Logical; if `TRUE` and `SeuratObject` is installed, wraps
 #'   the assembled matrix and QC metadata directly into a `Seurat` object.
+#' @param strip_ensg_version Logical. Remove trailing numeric versions from
+#'   Ensembl gene IDs before alignment. Dotted gene symbols are left intact.
 #' @param threads Optional OpenMP thread count (defaults to `fastsc_threads("latency")`).
 #' @param progress Logical or `NULL` controlling live console progress output.
 #' @param allow_small_chunk Logical; if `TRUE`, allows `max_nnz_per_chunk` values

@@ -6,7 +6,7 @@
 \usage{
 fastsc_norm_hvg_pca(
   obj,
-  assay = "RNA",
+  assay = NULL,
   mode = c("sct", "lognorm"),
   theta_mode = c("gene_nb", "fixed_100"),
   robust_loess = TRUE,
@@ -25,7 +25,8 @@ fastsc_norm_hvg_pca(
 \item{obj}{A \code{Seurat}, \code{SingleCellExperiment}, \code{dgCMatrix}, or list of
 \code{dgCMatrix} count layers.}
 
-\item{assay}{Assay name (default \code{"RNA"}).}
+\item{assay}{Optional assay name (\code{NULL} auto-selects \code{"RNA"} / default assay;
+explicitly naming a missing assay errors).}
 
 \item{mode}{Normalization model: \code{"sct"} (analytical NB Pearson residuals)
 or \code{"lognorm"} (LogNormalize + exact Seurat VST).}
@@ -38,9 +39,10 @@ gene-wise MoM NB theta) or \code{"fixed_100"} (Lause-Berens-Kobak analytic theta
 outlier genes.}
 
 \item{vars.to.regress}{Optional character vector of metadata column names
-(for \code{Seurat} / \code{SingleCellExperiment}) or a numeric matrix/data.frame of
-cell-level covariates (\verb{N x P}) to regress out exactly in zero-dense SVD
-space without dense matrix materialization.}
+(for \code{Seurat} / \code{SingleCellExperiment}) or a numeric matrix/data.frame/vector
+of cell-level covariates (\verb{N x P}) to regress out in zero-dense SVD space.
+Named vectors / matrices / data.frames with explicit cell rownames are
+strictly aligned by cell ID.}
 
 \item{scale_after_regress}{Logical; if \code{TRUE} (default), rescales each gene's
 post-regression residuals to unit variance (matching \code{Seurat::ScaleData}).}
@@ -69,6 +71,7 @@ Performs end-to-end single-cell normalization (\code{"sct"} analytical Negative
 Binomial Pearson residuals or \code{"lognorm"} exact Seurat VST), highly variable
 gene selection, optional exact zero-dense covariate regression
 (\code{vars.to.regress} via Frisch-Waugh-Lovell low-rank orthogonal projection),
-and randomized SVD using pure-C++ CholeskyQR2 stabilization. Also returns
+and randomized SVD using pure-C++ CholeskyQR2 stabilization (with automatic
+double-precision Householder QR fallback when rank-deficient). Also returns
 exact statistical leverage scores (\verb{||V_j||_2^2}) at zero extra cost.
 }

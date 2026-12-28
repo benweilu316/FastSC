@@ -20,8 +20,9 @@ fastsc_gene_cor(
 \item{target}{Either:
 \itemize{
 \item A character vector of gene name(s) in \code{obj} (auto-extracted as \code{log1p(CP10K)}),
-\item A numeric vector of length \code{N}, or
-\item A numeric matrix/data.frame (\verb{N x Q}) of continuous cell-level targets.
+\item A numeric vector of length \code{N} (strictly aligned by cell names if named), or
+\item A numeric matrix/data.frame (\verb{N x Q}) of continuous cell-level targets
+(strictly aligned by rownames if present).
 }}
 
 \item{method}{\code{"spearman"} (exact tie-corrected sparse rank correlation) or
@@ -38,7 +39,7 @@ fastsc_gene_cor(
 \value{
 If \code{Q == 1}, a sorted \code{data.frame} (\code{gene}, \code{cor}, \code{p_val},
 \code{log10_p_val}, \code{fdr}); if \code{Q > 1}, a list of matrices (\code{cor}, \code{p_val},
-\code{log10_p_val}, \code{fdr}).
+\code{log10_p_val}, \code{fdr}). Constant or untested genes return \code{NA}.
 }
 \description{
 Computes exact Pearson or tie-corrected Spearman correlations and

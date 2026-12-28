@@ -19,7 +19,8 @@ fastsc_starsolo(
   features = "GeneFull_Ex50pAS",
   star_bin = NULL,
   barcode_suffix = "",
-  dry_run = FALSE
+  dry_run = FALSE,
+  shm_tag = "star_ref"
 )
 }
 \arguments{
@@ -58,6 +59,9 @@ multi-sample batch reuse (default \code{FALSE}).}
 
 \item{dry_run}{Logical; if \code{TRUE}, returns the constructed command arguments
 without executing (useful for verification and cross-platform tests).}
+
+\item{shm_tag}{Alphanumeric identifier for \verb{/dev/shm/fastsc_<shm_tag>}
+staging isolation across concurrent runs/genomes (default \code{"star_ref"}).}
 }
 \value{
 A list with \code{status}, \code{command}, \code{matrix_dir}, and \code{summary_file}.

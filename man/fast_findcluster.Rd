@@ -6,13 +6,14 @@
 \usage{
 fast_findcluster(
   scRNA,
-  assay = "RNA",
+  assay = NULL,
   mode = c("sct", "lognorm"),
   theta_mode = c("gene_nb", "fixed_100"),
   vars.to.regress = NULL,
   n_hvg = 2000L,
   npcs = 50L,
   pc.num = 1:40,
+  q_iter = 5L,
   harmony = TRUE,
   batch_var = "orig.ident",
   harmony_backend = c("native", "harmony"),
@@ -32,7 +33,7 @@ fast_findcluster(
 \arguments{
 \item{scRNA}{A \code{Seurat} v4 or v5 object.}
 
-\item{assay}{Input counts assay (default \code{"RNA"}).}
+\item{assay}{Optional input counts assay (\code{NULL} auto-selects \code{"RNA"} / default assay).}
 
 \item{mode}{\code{"sct"} (analytical NB Pearson residuals) or \code{"lognorm"} (exact VST).}
 
@@ -47,11 +48,13 @@ zero dense matrix allocation.}
 
 \item{pc.num}{PCs fed into Harmony / KNN (default \code{1:40}).}
 
+\item{q_iter}{Number of randomized SVD power iterations (default \code{5L}).}
+
 \item{harmony}{Logical; run batch integration (default \code{TRUE}).}
 
 \item{batch_var}{Batch metadata column name(s) (default \code{"orig.ident"}).}
 
-\item{harmony_backend}{\code{"native"} (default FastSC v3.0 C++ FastHarmony2) or \code{"harmony"}.}
+\item{harmony_backend}{\code{"native"} (default FastSC C++ FastHarmony2) or \code{"harmony"}.}
 
 \item{sketch_harmony}{\code{"auto"}, \code{TRUE}, or \code{FALSE}.}
 
@@ -84,7 +87,7 @@ clustering metadata (\code{seurat_clusters} and \verb{fast_<alg>_res.<r>}).
 One-call accelerated workflow: Zero-Dense Normalization (\code{"sct"} or \code{"lognorm"})
 \itemize{
 \item optional exact zero-dense covariate regression + Randomized SVD + Native
-OpenMP FastHarmony2 + Shared HNSW-KNN + Jaccard SNN + Parallel Leiden/Louvain
+OpenMP FastHarmony2 + Shared HNSW-KNN + Jaccard SNN + Fork-Safe Leiden/Louvain
 \item Parallel \code{uwot} UMAP.
 }
 }

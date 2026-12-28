@@ -16,7 +16,8 @@ fastsc_lisi(
 \arguments{
 \item{emb}{Numeric embedding matrix (\verb{N x D}), e.g. PCA or Harmony embeddings.}
 
-\item{meta_data}{Data frame of cell metadata (\code{nrow == N}), or a single label vector.}
+\item{meta_data}{Data frame of cell metadata (\code{nrow == N}, aligned by cell
+rownames when explicit rownames are present), or a single label vector.}
 
 \item{label_colnames}{Character vector of column names in \code{meta_data} to score.}
 
@@ -33,6 +34,7 @@ A \code{data.frame} with one numeric column per label (\code{nrow == N}).
 \description{
 Computes exact Gaussian perplexity-matched Local Inverse Simpson's Index
 (Korsunsky et al. 2019; Luecken et al. 2022 scIB) in parallel C++/OpenMP.
-Use with batch labels for \strong{iLISI} (higher = better batch mixing) and with
-cell-type labels for \strong{cLISI} (closer to \code{1.0} = better biological purity).
+Shares a single perplexity bisection across multiple labels with identical
+non-NA neighborhood masks, strictly aligns \code{meta_data} by cell names when
+present, and returns \code{NA} for cells with no valid labeled neighbors.
 }

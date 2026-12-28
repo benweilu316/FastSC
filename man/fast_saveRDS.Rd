@@ -12,6 +12,7 @@ fast_saveRDS(
   format = c("gzip", "rds", "zstd", "fastsc"),
   slab_min_bytes = 1048576,
   sidecar_cache = FALSE,
+  indexed = TRUE,
   progress = NULL
 )
 }
@@ -34,6 +35,12 @@ slab extraction (default \code{1048576}, 1 MiB).}
 \item{sidecar_cache}{Logical; if \code{TRUE} and \code{format != "fastsc"}, also atomically
 write a verified \verb{<file>.fscr} sidecar cache alongside the portable \code{.rds}
 (default \code{FALSE}).}
+
+\item{indexed}{Logical; when \code{format = "gzip"}, embed an RFC 1952 compliant
+zero-byte empty-member \code{FEXTRA} index (\code{FSCG0001}) at the tail of the \code{.rds}
+file (default \code{TRUE}). Remains 100\% readable by vanilla \code{base::readRDS()}
+and \code{gzip -t}, while enabling \code{FastSC::fast_readRDS()} to decode the file
+in parallel directly into R heap memory with zero sidecar files!}
 
 \item{progress}{Logical or \code{NULL} (defaults to \code{getOption("fastsc.progress", interactive())})
 controlling live console progress output.}

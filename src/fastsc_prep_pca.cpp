@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "fastsc_common.h"
+#include <cfloat>
 
 using namespace Rcpp;
 using namespace fastsc;
@@ -282,6 +283,26 @@ NumericVector fast_multilayer_vst_varstd_cpp(const List& counts_list,
 //    v3.3.1 P0-18 fix: Exact unique-UMI baseline summation (zero binning drift)
 //    and strict non-negative finite validation (P0-04)
 // ============================================================================
+namespace {
+// On e.g. Apple Silicon, long double only has double precision. A long
+// stream of sparse corrections can then lose more than the entire residual.
+// Carry the rounding error between additions on these targets only.
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+struct SctSum {
+  long double value = 0, error = 0;
+  void operator+=(long double x) {
+    const long double y = x - error;
+    const long double next = value + y;
+    error = (next - value) - y;
+    value = next;
+  }
+  operator long double() const { return value; }
+};
+#else
+using SctSum = long double;
+#endif
+}
+
 // [[Rcpp::export]]
 List fast_multilayer_sct_resvar_cpp(const List& counts_list,
                                     const NumericVector& cell_umi,
@@ -405,10 +426,10 @@ List fast_multilayer_sct_resvar_cpp(const List& counts_list,
     double p = pg[g];
     if (p <= 0.0) continue;
     double ith = inv_th[g];
-    long double s1 = 0.0L, s2 = 0.0L;
+    SctSum s1{}, s2{};
     for (size_t b0 = 0; b0 < n_base; b0 += UBLK) {
       size_t b1 = std::min(n_base, b0 + UBLK);
-      long double blk1 = 0.0L, blk2 = 0.0L;
+      SctSum blk1{}, blk2{};
       for (size_t b = b0; b < b1; ++b) {
         double mu = p * base_u[b];
         if (mu <= 0.0) continue;
@@ -427,8 +448,8 @@ List fast_multilayer_sct_resvar_cpp(const List& counts_list,
     base_s2[g] = s2;
   }
 
-  std::vector<std::vector<long double>> t_d1(T, std::vector<long double>(G, 0.0L));
-  std::vector<std::vector<long double>> t_d2(T, std::vector<long double>(G, 0.0L));
+  std::vector<std::vector<SctSum>> t_d1(T, std::vector<SctSum>(G));
+  std::vector<std::vector<SctSum>> t_d2(T, std::vector<SctSum>(G));
   std::atomic<int> bad_flag(0);
 
   for (int k = 0; k < K; ++k) {

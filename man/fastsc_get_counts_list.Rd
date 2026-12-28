@@ -4,13 +4,17 @@
 \alias{fastsc_get_counts_list}
 \title{Extract Multi-Layer Sparse Counts Zero-Copy}
 \usage{
-fastsc_get_counts_list(obj, assay = "RNA")
+fastsc_get_counts_list(obj, assay = NULL)
 }
 \arguments{
 \item{obj}{A \code{Seurat}, \code{SingleCellExperiment}, \code{dgCMatrix}, \code{IterableMatrix},
-or a \code{list} of \code{dgCMatrix} objects sharing identical rows (genes).}
+or a \code{list} of \code{dgCMatrix} objects.}
 
-\item{assay}{Assay name for \code{Seurat} or \code{SingleCellExperiment} objects.}
+\item{assay}{Optional assay name for \code{Seurat} or \code{SingleCellExperiment} objects.
+When \code{NULL} (default), automatically selects \code{"RNA"} / default assay for
+\code{Seurat} and \code{"counts"} / first assay for \code{SingleCellExperiment}. When
+explicitly provided, missing assays raise an error rather than silently
+substituting another assay.}
 }
 \value{
 A \code{list} of \code{dgCMatrix} matrices with attributes \code{genes}, \code{cells},
@@ -27,7 +31,7 @@ Supports:
 \item \code{Seurat} v5 (\code{Assay5}, single or multi-layer \verb{counts*})
 \item \code{Seurat} v4 (\code{Assay})
 \item \code{SingleCellExperiment} (\code{counts} assay)
-\item Raw \code{dgCMatrix} or \code{list} of \code{dgCMatrix}
+\item Raw \code{dgCMatrix} or \code{list} of \code{dgCMatrix} (strictly aligns gene rows across layers)
 \item \code{BPCells} \code{IterableMatrix} (converted chunk-safely to \code{dgCMatrix} list)
 }
 }

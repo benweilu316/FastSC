@@ -29,7 +29,8 @@ fastsc_harmony(
 \arguments{
 \item{data_mat}{Numeric matrix of cell embeddings (\verb{N x D}), e.g. PCA.}
 
-\item{meta_data}{Data frame of cell metadata (\code{nrow == N}), or a batch vector
+\item{meta_data}{Data frame of cell metadata (\code{nrow == N}, strictly aligned
+by cell rownames when explicit rownames are present), or a batch vector
 when \code{vars_use} is \code{NULL}.}
 
 \item{vars_use}{Character vector of one or more batch variable names in
@@ -41,13 +42,14 @@ when \code{vars_use} is \code{NULL}.}
 \item{theta}{Diversity clustering penalty (scalar or length \code{length(vars_use)},
 default \code{2.0}).}
 
-\item{sigma}{Soft-clustering entropy width (default \code{0.1}).}
+\item{sigma}{Soft-clustering entropy width (must be finite and \verb{> 0}, default \code{0.1}).}
 
 \item{alpha}{Harmony2 dynamic per-cluster-per-batch ridge scaling factor
 (\code{lambda_kb = max(lambda_min, alpha * E_kb)}, default \code{0.2}).}
 
-\item{lambda}{Optional fixed ridge penalty (if \verb{> 0}, overrides \code{alpha} and
-runs classical Harmony1 fixed regularization).}
+\item{lambda}{Optional fixed ridge penalty (scalar or length \code{length(vars_use)};
+values \verb{> 0} override \code{alpha} with fixed ridge regularization, values \verb{<= 0}
+use Harmony2 dynamic regularization).}
 
 \item{lambda_min}{Lower numerical floor for dynamic ridge regularization (default \code{1e-4}).}
 
@@ -80,6 +82,6 @@ Ultra-fast, mathematically exact C++17/OpenMP implementation of Harmony2
 batch integration (Korsunsky et al. 2019; Harmony2 dynamic regularization).
 Eliminates \code{O(B^3)} dense ridge matrix inversions via a closed-form \code{O(B)}
 Schur-complement solver for single-variable integration (and pure-C++
-Cholesky for multi-covariate integration), with zero external OpenBLAS
-calls and zero thread-pool contention.
+Cholesky with unified pre-solve batch pruning for multi-covariate integration),
+with zero external OpenBLAS calls and zero thread-pool contention.
 }

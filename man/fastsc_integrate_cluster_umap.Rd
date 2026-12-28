@@ -39,7 +39,7 @@ fastsc_integrate_cluster_umap(
 
 \item{do_harmony}{Logical; run batch integration (default \code{TRUE}).}
 
-\item{harmony_backend}{Integration engine: \code{"native"} (FastSC v3.0 C++17/OpenMP
+\item{harmony_backend}{Integration engine: \code{"native"} (FastSC C++17/OpenMP
 Schur-complement FastHarmony2, zero BLAS contention, exact full-atlas scaling)
 or \code{"harmony"} (external \code{harmony::RunHarmony}).}
 
@@ -81,6 +81,6 @@ A list with updated \code{obj} and \code{timings}.
 \description{
 Runs batch integration (native OpenMP Schur-complement \code{\link[=fastsc_harmony]{fastsc_harmony()}}),
 a single shared HNSW-KNN search reused by both Jaccard SNN clustering and
-\code{uwot} UMAP (zero redundant KNN!), parallel C-igraph Leiden/Louvain across
-all resolutions, and parallel SGD UMAP.
+\code{uwot} UMAP (zero redundant KNN!), C-igraph Leiden / zero-copy CSR Louvain
+across all resolutions (no fork-after-OpenMP), and parallel SGD UMAP.
 }

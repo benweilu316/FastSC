@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 4.0.0](https://img.shields.io/badge/Version-4.0.0-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.1](https://img.shields.io/badge/Version-4.0.1-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,12 @@
 *（基于 4.9 万、21.7 万、44 样本 43.4 万与 118 万多脏器人类单细胞队列及 7.39 亿条真实 FASTQ reads 实测；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
 
 ---
+
+## v4.0.1 兼容性修复
+
+本版修正了部分平台上 SCT 残差方差累加的舍入误差。Unix 系统的 RDS 压缩和解压改用 `posix_spawn` 启动外部程序，并检查退出状态。测试会对照当前 R 版本的 `base::saveRDS()`，核实 `ascii = NA` 时的返回结果或错误。同步更新了参数文档和持续集成依赖。
+
+下方性能数据来自 v4.0.0 及更早版本。
 
 ## v4.0.0 里程碑升级：三大精确无损核心引擎（多核 TRLM UMAP 谱初始化 + 原生 CSR 精确 Traag Leiden + 零侧车单文件自索引标准 gzip RDS）
 

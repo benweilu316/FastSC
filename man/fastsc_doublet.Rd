@@ -30,7 +30,8 @@ fastsc_doublet(
   add_to_meta = FALSE,
   threads = NULL,
   seed = 42L,
-  progress = NULL
+  progress = NULL,
+  reference = c("scanpy", "scrublet")
 )
 }
 \arguments{
@@ -44,8 +45,8 @@ of per-sample \code{dgCMatrix} count matrices.}
 \code{"hybrid"} (\code{scDblFinder}-inspired multi-scale decontaminated classifier).}
 
 \item{batch_var}{Optional sample/batch column name in \code{obj@meta.data} (or
-a character/factor vector of length \code{ncol(obj)}) for strict per-sample
-doublet detection.}
+a character/factor vector of length \code{ncol(obj)}; if named, strictly aligned
+to cell IDs) for strict per-sample doublet detection.}
 
 \item{expected_doublet_rate}{Numeric prior doublet rate in \verb{(0, 0.5)}, or
 \code{"auto"} (default) which uses the 10X/SeekGene Poisson loading curve
@@ -73,10 +74,10 @@ for bimodal threshold estimation & hybrid calibration (default \code{10000L};
 all simulated doublets remain indexed for zero-bias density).}
 
 \item{knn_backend}{Nearest-neighbor engine: \code{"ivf"} (default, FastSC native
-FAISS-inspired contiguous IVF-Flat SIMD Exact-KNN — 10-30x faster than
-HNSW on high-k doublet graphs with >99.3\% recall) or \code{"hnsw"} (\code{RcppHNSW}).}
+FAISS-inspired contiguous IVF-Flat SIMD KNN — exact for \code{N <= 4000},
+multi-probe IVF-Flat for larger datasets) or \code{"hnsw"} (\code{RcppHNSW}).}
 
-\item{log_transform}{Logical; apply \code{log1p()} before HVG normalization and PCA
+\item{log_transform}{Logical; apply log transform before PCA
 (default \code{FALSE}, matching \code{scanpy.pp.scrublet}).}
 
 \item{mean_center}{Logical; center genes before PCA (default \code{TRUE}).}
@@ -114,6 +115,12 @@ safely returned with \code{doublet_score = 0} and \code{predicted_doublet = FALS
 
 \item{progress}{Logical or \code{NULL} controlling live console progress output
 across multi-sample cohorts.}
+
+\item{reference}{Normalization reference convention: \code{"scanpy"} (default,
+matches \code{scanpy.pp.scrublet} 1.11/1.13: median total-UMI normalization
+before \code{log1p} when \code{log_transform = TRUE}, then HVG 1e6 normalization) or
+\code{"scrublet"} (original Wolock et al. 2019: full-transcriptome total UMI
+normalization to 1e6 and \code{log10(1 + ...)} when \code{log_transform = TRUE}).}
 }
 \value{
 If \code{add_to_meta = TRUE}, returns updated \code{obj}. Otherwise returns a
@@ -121,7 +128,7 @@ list with:
 \itemize{
 \item \code{results}: Per-cell \code{data.frame} (\code{cell_id}, \code{batch}, \code{doublet_score},
 \code{scrublet_score}, \code{doublet_error}, \code{z_score}, \code{predicted_doublet}).
-\item \code{sample_summary}: Per-sample summary table (\code{batch}, \code{n_cells},
+\item \code{sample_summary}: Per-sample summary table (\code{batch}, \code{n_cells}, \code{n_hvg},
 \code{expected_rate}, \code{threshold}, \code{threshold_source}, \code{n_doublets},
 \code{detected_rate}, \code{detectable_fraction}, \code{sec}).
 \item \code{timings}: Total elapsed wall-clock seconds.
@@ -130,22 +137,23 @@ list with:
 \description{
 Ultra-fast C++17/OpenMP doublet detection engine supporting two modes:
 \itemize{
-\item \code{"scrublet"} (default): Mathematically exact zero-dense Scrublet
-(Wolock et al., \emph{Cell Systems} 2019 / \code{scanpy.pp.scrublet}). Uses an exact
-affine convex-combination identity (\code{Z_sim = wa * Z_a + wb * Z_b}) when
-\code{log_transform = FALSE} and \code{umi_subsampling = 1.0}, projecting 100k+
-simulated doublets in <1 ms at machine precision (\code{1e-15}) with zero dense
-memory allocation, followed by 40-core \code{RcppHNSW::hnsw_knn} and exact
-Bayesian posterior scoring.
+\item \code{"scrublet"} (default): Zero-dense Scrublet supporting both
+\code{reference = "scanpy"} (\code{scanpy.pp.scrublet} 1.11/1.13 normalization) and
+\code{reference = "scrublet"} (original Wolock et al. 2019 full-transcriptome UMI
+normalization and \code{log10(1 + ...)}). Uses a unified PCA projection operator
+(\code{Z_obs = A_obs * V} and \code{Z_sim = A_sim * V}) and an exact affine
+convex-combination identity when \code{log_transform = FALSE} and
+\code{umi_subsampling = 1.0}.
 \item \code{"hybrid"}: \code{scDblFinder}-inspired zero-dependency C++ classifier combining
 multi-scale Gaussian-weighted kNN doublet density, local obs/sim distance
 ratio, and strongly regularized depth features via 2-round iteratively
-decontaminated L2-regularized IRLS with exact Bayesian prior calibration.
+decontaminated L2-regularized IRLS with Bayesian prior calibration.
 }
 }
 \details{
-Automatically handles multi-sample cohorts via \code{batch_var} (running strictly
-per-sample without cross-sample contamination), safely skips ultra-small
-samples (\verb{< min_cells_sample}), and includes an overload physical guard to
-prevent catastrophic over-calling on high-capture samples (e.g., 47k cells).
+Automatically handles multi-sample cohorts via \code{batch_var} (strictly aligned
+by cell name when named, running per-sample without cross-sample
+contamination), safely skips ultra-small samples (\verb{< min_cells_sample}), and
+includes an overload physical guard to prevent catastrophic over-calling on
+high-capture samples.
 }

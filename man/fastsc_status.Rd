@@ -8,11 +8,11 @@ fastsc_status()
 }
 \value{
 A list with \code{version}, \code{active}, \code{search_pos},
-\code{accelerated_functions}, \code{latency_threads}, \code{compute_threads}, and
-\code{zstd_available}.
+\code{accelerated_functions}, \code{latency_threads}, \code{compute_threads},
+\code{blas_threads}, and \code{zstd_available}.
 }
 \description{
 Reports installed version, active heterogeneous split-track thread budgets,
-\code{zstd} availability, search-path position, and which Seurat/Harmony/UCell/IO
-functions are currently accelerated by \code{\link[=fastsc_activate]{fastsc_activate()}}.
+live BLAS thread count, \code{zstd} availability, search-path position, and which
+Seurat/Harmony/UCell/IO functions are currently accelerated by \code{\link[=fastsc_activate]{fastsc_activate()}}.
 }

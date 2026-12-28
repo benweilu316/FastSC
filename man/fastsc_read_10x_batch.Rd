@@ -26,7 +26,8 @@ fastsc_read_10x_batch(
   strip_ensg_version = TRUE,
   return_seurat = FALSE,
   threads = NULL,
-  progress = NULL
+  progress = NULL,
+  allow_small_chunk = getOption("fastsc.allow_small_chunk", FALSE)
 )
 }
 \arguments{
@@ -87,12 +88,19 @@ Defaults to the majority naming convention across samples.}
 \item{max_nnz_per_chunk}{Maximum non-zeros per output \code{dgCMatrix} chunk
 (default \code{2e9}, safely below R's 32-bit \code{2^31 - 1} sparse index limit).}
 
+\item{strip_ensg_version}{Logical. Remove trailing numeric versions from
+Ensembl gene IDs before alignment. Dotted gene symbols are left intact.}
+
 \item{return_seurat}{Logical; if \code{TRUE} and \code{SeuratObject} is installed, wraps
 the assembled matrix and QC metadata directly into a \code{Seurat} object.}
 
 \item{threads}{Optional OpenMP thread count (defaults to \code{fastsc_threads("latency")}).}
 
 \item{progress}{Logical or \code{NULL} controlling live console progress output.}
+
+\item{allow_small_chunk}{Logical; if \code{TRUE}, allows \code{max_nnz_per_chunk} values
+below \code{1e6} (useful for testing column-boundary chunking; defaults to
+\code{getOption("fastsc.allow_small_chunk", FALSE)}).}
 }
 \value{
 A list containing:

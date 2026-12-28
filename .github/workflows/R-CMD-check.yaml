@@ -25,13 +25,23 @@ jobs:
       R_KEEP_PKG_SOURCE: yes
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: r-lib/actions/setup-r@v2
         with:
           r-version: ${{ matrix.config.r }}
           http-user-agent: ${{ matrix.config.http-user-agent }}
           use-public-rspm: true
+
+      - name: Select Bioconductor 3.24 on Linux with R 4.6
+        if: runner.os == 'Linux'
+        shell: Rscript {0}
+        run: |
+          # BiocParallel 1.46.0 vendors headers incompatible with BH 1.93.
+          # Keep automatic Bioconductor selection on other R branches.
+          if (getRversion() >= "4.6" && getRversion() < "4.7") {
+            cat("R_BIOC_VERSION=3.24\n", file = Sys.getenv("GITHUB_ENV"), append = TRUE)
+          }
 
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:

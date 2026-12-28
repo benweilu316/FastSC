@@ -13,6 +13,7 @@ fastsc_deactivate(verbose = TRUE)
 Invisibly returns \code{TRUE} if detached, \code{FALSE} if already inactive.
 }
 \description{
-Cleanly detaches \code{"FastSC:dropin"} from R's search path so all calls return
-to their original package implementations.
+Cleanly detaches \code{"FastSC:dropin"} from R's search path and restores the
+pre-activation BLAS, OpenMP, RcppParallel, and \code{options("fastsc.threads")}
+thread settings so all calls return to their original package behavior.
 }

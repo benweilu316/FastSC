@@ -62,11 +62,12 @@ millions of cells in a single OpenMP C++ pass without dense coercion or
 Supports two mathematically exact modes:
 \itemize{
 \item \code{method = "ucell"}: Exact rank-based Mann-Whitney U score matching
-Andreatta & Carmona (2021) \code{UCell} (handles positive \code{"GENE+"} and
-negative \code{"GENE-"} markers, exact average ties across \code{max_rank} boundary,
-and exploits per-cell monotonicity of \code{log1p(CP10K)} to rank raw counts
-directly with zero precision loss).
+Andreatta & Carmona (2021) \code{UCell} 2.6.2 (handles positive \code{"GENE+"} and
+negative \code{"GENE-"} markers, effective \code{min(max_rank, G)} cap, exact zero-tie
+midrank on small gene sets, and exact \code{O(nnz + V)} integer UMI histogram
+ranking with zero numerical error).
 \item \code{method = "seurat"}: Exact expression-binned background-controlled score
-matching \code{Seurat::AddModuleScore()} via collapsed sparse linear weights.
+matching \code{Seurat::AddModuleScore()} (unique-deduplicated control gene set
+per module with collapsed sparse linear weights).
 }
 }

@@ -1,6 +1,6 @@
 Package: FastSC
 Title: High-Performance Zero-Dense Single-Cell RNA-seq Engine in C++17 and OpenMP
-Version: 4.0.0
+Version: 4.0.1
 SystemRequirements: zlib (optional: libdeflate, libzstd)
 Authors@R: person("Benwei", "Lu", role = c("aut", "cre"),
                   email = "benweilu316@users.noreply.github.com")
@@ -28,13 +28,14 @@ Imports:
     Rcpp (>= 1.0.10),
     RcppHNSW,
     RhpcBLASctl,
-    igraph,
     uwot,
     stats,
     utils,
     methods,
     parallel
 Suggests:
+    igraph,
+    RSpectra,
     Seurat,
     SeuratObject (>= 5.0.0),
     SingleCellExperiment,

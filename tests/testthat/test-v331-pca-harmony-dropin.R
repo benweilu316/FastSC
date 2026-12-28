@@ -75,6 +75,20 @@ test_that("P0-18 & P0-04: SCT exact unique-UMI baseline gives 0 residual varianc
   expect_equal(rv$res_var, c(0.0, 0.0), tolerance = 1e-12)
   expect_equal(rv$res_mean, c(0.0, 0.0), tolerance = 1e-12)
 
+  # Preserve small real deviations, including on platforms where long
+  # double has the same precision as double. Keep row and column totals.
+  perturbed <- m_dense
+  perturbed[, 3:4] <- perturbed[, 3:4] + matrix(c(1, -1, -1, 1), 2)
+  mu <- outer(rowSums(perturbed) / sum(u), u)
+  residual <- (perturbed - mu) / sqrt(mu + mu^2 / 100)
+  for (threads in c(1L, 2L)) {
+    ans <- FastSC:::fast_multilayer_sct_resvar_cpp(
+      list(methods::as(perturbed, "dgCMatrix")), u, rowSums(perturbed),
+      c(100, 100), clip_val, threads)
+    expect_true(all(ans$res_var > 0))
+    expect_lt(max(abs(ans$res_var - apply(residual, 1, stats::var))), 1e-12)
+  }
+
   # P0-04: NaN / negative counts must raise explicit error (no NaN->int UB)
   m_nan <- m_sp[, 1:20]
   m_nan@x[1L] <- NaN
@@ -326,13 +340,31 @@ test_that("P0-19, P0-22, P1-02, P1-03 & Drop-In guards: full-matrix fingerprint,
   on.exit(unlink(tf_na), add = TRUE)
   user_env$tf_na <- tf_na
   user_env$x_small <- list(a = 1:5)
-  evalq(saveRDS(x_small, tf_na, ascii = NA, compress = TRUE), envir = user_env)
+  # Some R releases accept NA to request hex ASCII. Others reject it.
+  # Compare the same call with base R on the running interpreter.
+  tf_base <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_base), add = TRUE)
+  reference <- tryCatch(base::saveRDS(user_env$x_small, tf_base, ascii = NA,
+                                      compress = TRUE), error = identity)
+  wrapped <- tryCatch(evalq(saveRDS(x_small, tf_na, ascii = NA, compress = TRUE),
+                            envir = user_env), error = identity)
+  if (inherits(reference, "error")) {
+    expect_identical(class(wrapped), class(reference))
+    expect_identical(conditionMessage(wrapped), conditionMessage(reference))
+  } else {
+    expect_identical(wrapped, reference)
+    expect_identical(base::readRDS(tf_na), user_env$x_small)
+    con_gz <- gzfile(tf_na, "rb")
+    first_line <- tryCatch(readLines(con_gz, n = 1L, warn = FALSE),
+                           finally = close(con_gz))
+    expect_identical(first_line, "A")
+  }
+  # A supported text request must still be readable on both kinds of R.
+  evalq(saveRDS(x_small, tf_na, ascii = TRUE, compress = TRUE), envir = user_env)
   expect_identical(base::readRDS(tf_na), user_env$x_small)
-  # Decompressed stream from base::saveRDS(ascii = NA) starts with 'A' (ASCII), NOT 'X' (binary XDR)
   con_gz <- gzfile(tf_na, "rb")
-  first_line <- readLines(con_gz, n = 1L, warn = FALSE)
-  close(con_gz)
-  expect_identical(first_line, "A")
+  expect_identical(tryCatch(readLines(con_gz, n = 1L, warn = FALSE),
+                            finally = close(con_gz)), "A")
 
   # 6. Seurat drop-in guards: RunPCA tiny-N fallback (never returns NULL!),
   #    .fastsc_is_std_lognorm_assay without NormalizeData history, and multi-assay AggregateExpression

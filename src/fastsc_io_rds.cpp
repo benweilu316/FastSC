@@ -72,6 +72,12 @@
 #include <sys/statvfs.h>
 #include <signal.h>
 #include <dirent.h>
+#include <spawn.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern "C" char **environ;
+#endif
 #endif
 
 using namespace Rcpp;
@@ -1566,6 +1572,65 @@ inline int64_t read_child_fd_pos(pid_t pid, int fd_num) {
 }
 #endif
 
+// An R process may have closed stdin or stdout. Keep the original pipe and
+// file descriptors separate from the targets of the child's dup2 actions.
+inline void relocate_rds_fd(FdGuard& handle) {
+  if (handle.fd > STDERR_FILENO) return;
+  int copy = ::fcntl(handle.fd, F_DUPFD, STDERR_FILENO + 1);
+  if (copy < 0) stop("Cannot duplicate RDS descriptor: %s", std::strerror(errno));
+  handle.close();
+  handle.fd = copy;
+}
+
+// No shell, and no code in a forked copy of a multithreaded R process.
+// The caller owns the retained endpoint and the child only after success.
+void spawn_rds_pipe(const std::string& bin_path, const CharacterVector& args,
+                    int& parent_fd, pid_t& child_pid, FdGuard* output = nullptr) {
+  std::vector<std::string> strings;
+  strings.reserve(static_cast<size_t>(args.size()) + 1);
+  strings.push_back(bin_path);
+  for (R_xlen_t i = 0; i < args.size(); ++i) strings.push_back(as<std::string>(args[i]));
+  std::vector<char*> argv;
+  argv.reserve(strings.size() + 1);
+  for (auto& s : strings) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  int fds[2];
+  if (::pipe(fds) != 0) stop("Cannot create RDS pipe: %s", std::strerror(errno));
+  FdGuard read_end(fds[0]), write_end(fds[1]);
+  relocate_rds_fd(read_end);
+  relocate_rds_fd(write_end);
+  if (output) relocate_rds_fd(*output);
+  FdGuard& retained = output ? write_end : read_end;
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+  (void)::fcntl(retained.fd, F_SETPIPE_SZ, 1048576);
+#endif
+#if defined(__APPLE__)
+  char** envp = *_NSGetEnviron();
+#else
+  char** envp = environ;
+#endif
+  pid_t pid = -1;
+  posix_spawn_file_actions_t actions;
+  int rc = ::posix_spawn_file_actions_init(&actions);
+  if (rc == 0) {
+    if (output)
+      rc = ::posix_spawn_file_actions_adddup2(&actions, read_end.fd, STDIN_FILENO);
+    if (!rc) rc = ::posix_spawn_file_actions_adddup2(
+        &actions, output ? output->fd : write_end.fd, STDOUT_FILENO);
+    if (!rc) rc = ::posix_spawn_file_actions_addclose(&actions, read_end.fd);
+    if (!rc) rc = ::posix_spawn_file_actions_addclose(&actions, write_end.fd);
+    if (!rc && output) rc = ::posix_spawn_file_actions_addclose(&actions, output->fd);
+    if (!rc) rc = ::posix_spawn(&pid, bin_path.c_str(), &actions, nullptr, argv.data(), envp);
+    (void)::posix_spawn_file_actions_destroy(&actions);
+  }
+  if (rc) stop("Cannot spawn %s '%s': %s", output ? "compressor" : "decompressor",
+               bin_path.c_str(), std::strerror(rc));
+  parent_fd = retained.fd;
+  retained.fd = -1;
+  child_pid = pid;
+}
+
 struct SubprocPipeReader {
   int fd = -1;
   pid_t child_pid = -1;
@@ -2533,49 +2598,13 @@ SEXP fast_read_pipe_rds_cpp(std::string bin_path,
     stop("File not found: %s", src_file.c_str());
   }
 
-  // Pre-build execv argv BEFORE fork() so child only calls async-signal-safe syscalls!
-  std::vector<std::string> arg_store;
-  arg_store.reserve(static_cast<size_t>(args.size()) + 1);
-  arg_store.push_back(bin_path);
-  for (R_xlen_t i = 0; i < args.size(); ++i) {
-    arg_store.push_back(as<std::string>(args[i]));
-  }
-  std::vector<char*> argv_ptrs;
-  argv_ptrs.reserve(arg_store.size() + 1);
-  for (auto& s : arg_store) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
-  argv_ptrs.push_back(nullptr);
-
-  int pipefd[2] = {-1, -1};
-  if (::pipe(pipefd) != 0) {
-    stop("Failed to create decompression pipe for: %s", src_file.c_str());
-  }
-#if defined(__linux__) && defined(F_SETPIPE_SZ)
-  (void)::fcntl(pipefd[0], F_SETPIPE_SZ, 1048576);
-#endif
-
-  pid_t pid = ::fork();
-  if (pid < 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    stop("Failed to fork decompressor process for: %s", src_file.c_str());
-  }
-  if (pid == 0) {
-    ::close(pipefd[0]);
-    if (::dup2(pipefd[1], STDOUT_FILENO) < 0) ::_exit(126);
-    ::close(pipefd[1]);
-    ::execv(bin_path.c_str(), argv_ptrs.data());
-    ::_exit(127);
-  }
-  ::close(pipefd[1]);
-
   FastSCProgress prog(prog_label, static_cast<int64_t>(src_size), show_progress,
                       true, "", 150, src_size >= (10ULL << 20));
   SubprocPipeReader reader;
-  reader.fd = pipefd[0];
-  reader.child_pid = pid;
   reader.src_file_size = src_size;
   reader.src_file = src_file;
   reader.prog = &prog;
+  spawn_rds_pipe(bin_path, args, reader.fd, reader.child_pid);
 
   struct R_inpstream_st in_stream;
   R_InitInPStream(&in_stream,
@@ -2634,46 +2663,11 @@ List fast_write_pipe_rds_cpp(SEXP obj,
   FdGuard out_fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666));
   if (out_fd.fd < 0) stop("Cannot open temporary output file for writing: %s", tmp_path.c_str());
 
-  std::vector<std::string> arg_store;
-  arg_store.reserve(static_cast<size_t>(args.size()) + 1);
-  arg_store.push_back(bin_path);
-  for (R_xlen_t i = 0; i < args.size(); ++i) {
-    arg_store.push_back(as<std::string>(args[i]));
-  }
-  std::vector<char*> argv_ptrs;
-  argv_ptrs.reserve(arg_store.size() + 1);
-  for (auto& s : arg_store) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
-  argv_ptrs.push_back(nullptr);
-
-  int pipefd[2] = {-1, -1};
-  if (::pipe(pipefd) != 0) stop("Failed to create compression pipe for: %s", out_file.c_str());
-#if defined(__linux__) && defined(F_SETPIPE_SZ)
-  (void)::fcntl(pipefd[1], F_SETPIPE_SZ, 1048576);
-#endif
-
-  pid_t pid = ::fork();
-  if (pid < 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    stop("Failed to fork compressor process for: %s", out_file.c_str());
-  }
-  if (pid == 0) {
-    ::close(pipefd[1]);
-    if (::dup2(pipefd[0], STDIN_FILENO) < 0) ::_exit(126);
-    if (::dup2(out_fd.fd, STDOUT_FILENO) < 0) ::_exit(126);
-    ::close(pipefd[0]);
-    ::close(out_fd.fd);
-    ::execv(bin_path.c_str(), argv_ptrs.data());
-    ::_exit(127);
-  }
-  ::close(pipefd[0]);
-  out_fd.close();
-
   FastSCProgress prog(prog_label, 0, show_progress, true, "", 150, false);
   SubprocPipeWriter writer;
-  writer.fd = pipefd[1];
-  writer.child_pid = pid;
   writer.prog = &prog;
+  spawn_rds_pipe(bin_path, args, writer.fd, writer.child_pid, &out_fd);
+  out_fd.close();
 
   struct R_outpstream_st out_stream;
   R_InitOutPStream(&out_stream,

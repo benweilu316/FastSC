@@ -11,6 +11,7 @@ fastsc_pseudobulk(
   assay = "RNA",
   sep = "__",
   min_cells = 1L,
+  what = c("all", "counts"),
   threads = NULL,
   progress = NULL
 )
@@ -18,28 +19,38 @@ fastsc_pseudobulk(
 \arguments{
 \item{obj}{A \code{Seurat}, \code{SingleCellExperiment}, \code{dgCMatrix}, or list of \code{dgCMatrix}.}
 
-\item{group.by}{One or more metadata column names (joined with \code{sep}) for
-\code{Seurat} / \code{SingleCellExperiment}.}
+\item{group.by}{One or more metadata column names (joined with \code{sep} for display)
+for \code{Seurat} / \code{SingleCellExperiment}.}
 
 \item{group_vec}{Optional explicit grouping vector of length \code{N}.}
 
 \item{assay}{Assay name (default \code{"RNA"}).}
 
-\item{sep}{Separator when combining multiple \code{group.by} columns (default \code{"__"}).}
+\item{sep}{Display separator when combining multiple \code{group.by} columns (default \code{"__"}).}
 
 \item{min_cells}{Minimum cells required to retain a pseudobulk profile (default \code{1L}).}
+
+\item{what}{Aggregation payload: \code{"all"} (default; returns \code{counts}, \code{mean_lognorm},
+\code{pct_expr}, \code{n_cells}) or \code{"counts"} (fast counts-only path skipping \code{cell_umi}
+and \code{log1p}, 1.5-3.5x faster for \code{AggregateExpression}).}
 
 \item{threads}{Optional OpenMP thread count.}
 
 \item{progress}{Logical or \code{NULL} controlling live console progress output.}
 }
 \value{
-A list with \code{counts} (\verb{G x M} matrix), \code{mean_lognorm} (\verb{G x M}),
-\code{pct_expr} (\verb{G x M}), and \code{n_cells} (named integer vector).
+A list with \code{counts} (\verb{G x M} matrix), \code{mean_lognorm} (\verb{G x M} or \code{NULL}),
+\code{pct_expr} (\verb{G x M} or \code{NULL}), and \code{n_cells} (named integer vector).
 }
 \description{
 Aggregates raw UMI counts, mean \code{log1p(CP10K)} expression, detection
 fraction (\code{pct_expr}), and cell counts across arbitrary sample / cell-type
 groupings directly from multi-layer sparse matrices in a single lock-free
 OpenMP pass (zero \code{JoinLayers()}, ready for \code{DESeq2}, \code{edgeR}, or \code{limma-voom}).
+}
+\details{
+Multi-column \code{group.by} uses collision-free tuple integer encoding internally
+after checking \code{is.na()} on every raw column (so \verb{(A__B, C)} and \verb{(A, B__C)}
+are never merged, and \code{NA} values are cleanly excluded rather than converted
+to literal \code{"NA"}).
 }

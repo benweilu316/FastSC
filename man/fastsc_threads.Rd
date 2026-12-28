@@ -14,9 +14,7 @@ Pseudobulk, LISI, UMAP, zstd — scales well across SMT logical cores) or
 \code{"compute"} (AVX-512 dense reduction kernels such as SVD/PCA and FastHarmony2
 where capping to physical cores avoids FMA port and cache contention).}
 
-\item{n_cells}{Reserved optional cell count metadata (currently \code{"compute"}
-caps strictly to physical cores across all dataset sizes based on dual-socket
-scaling benchmarks).}
+\item{n_cells}{Reserved optional cell count metadata.}
 }
 \value{
 Integer thread count.
