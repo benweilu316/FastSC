@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 4.0.1](https://img.shields.io/badge/Version-4.0.1-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.2](https://img.shields.io/badge/Version-4.0.2-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,12 @@
 *(Verified on 49k, 217k, 434k [44-sample], and 1.18M [165-sample, 2.86B non-zeros] human single-cell cohorts plus 739M FASTQ reads on a 24-physical-core / 48-thread Intel Xeon Gold 6126 CPU server — zero GPU required, zero dense coercion, zero downsampling.)*
 
 ---
+
+## v4.0.2 update notices
+
+In interactive R, attaching FastSC or calling `fastsc_init()` or `FastSC::fastsc_activate()` with its default verbosity schedules an idle-time check of the latest public GitHub release. Only a newer stable version triggers a message. The request sends no analysis data, file names or installed version. FastSC never installs an update or restarts the session.
+
+Successful checks are cached for 24 hours. Scripts, batch jobs and CI skip the check. Network failures and missing optional packages (`later`, `curl`, `jsonlite`) are silent. To opt out, set `options(fastsc.check_updates = FALSE)` before loading FastSC, or set `FASTSC_CHECK_UPDATES=0` before starting R.
 
 ## v4.0.1 compatibility fixes
 

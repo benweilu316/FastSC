@@ -1544,6 +1544,7 @@ fastsc_activate <- function(targets = c("Read10X",
       paste(activated, collapse = ", ")
     ))
   }
+  if (isTRUE(verbose)) .fastsc_schedule_update()
   invisible(activated)
 }
 

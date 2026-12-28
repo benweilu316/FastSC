@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 4.0.1](https://img.shields.io/badge/Version-4.0.1-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.2](https://img.shields.io/badge/Version-4.0.2-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,6 +15,12 @@
 *（基于 4.9 万、21.7 万、44 样本 43.4 万与 118 万多脏器人类单细胞队列及 7.39 亿条真实 FASTQ reads 实测；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
 
 ---
+
+## v4.0.2 新版提醒
+
+在交互式 R 会话里，`library(FastSC)`、`fastsc_init()` 或默认的 `FastSC::fastsc_activate()` 会安排一次空闲时检查。FastSC 会向 GitHub 的公开接口查询本仓库的最新正式版。请求不包含分析数据、文件名或本地版本。仅在发现更高版本时显示一条消息，附下载链接，不自动安装，不重启会话。
+
+成功查询的结果会在用户缓存中保存 24 小时。脚本、批处理和持续集成不发起检查。断网或缺少可选包 `later`、`curl`、`jsonlite` 时静默跳过。想关闭提醒，可在加载前执行 `options(fastsc.check_updates = FALSE)`，也可以在启动 R 前设置环境变量 `FASTSC_CHECK_UPDATES=0`。
 
 ## v4.0.1 兼容性修复
 

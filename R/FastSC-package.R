@@ -24,5 +24,6 @@
 #' @return Invisibly returns the active integer thread count.
 #' @export
 fastsc_init <- function(threads = NULL, recompile = FALSE) {
+  .fastsc_schedule_update()
   invisible(fastsc_set_threads(threads = threads))
 }
