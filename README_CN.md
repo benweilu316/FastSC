@@ -1,20 +1,42 @@
 # FastSC
 
-**装完即用、全链路零改动无缝衔接 Seurat 的端到端单细胞 RNA-seq 精确加速引擎（独立 R 包 · 内置 C++17 / OpenMP · 覆盖原始 FASTQ 比对至百万细胞图谱与秒级 RDS 读写）。**
+**FastSC 是基于 C++17 与 OpenMP 的 R 包，用于加速单细胞 RNA 测序中的读写、定量、聚类和差异分析。**
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 4.0.2](https://img.shields.io/badge/Version-4.0.2-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.3](https://img.shields.io/badge/Version-4.0.3-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
-[![Zero-Dense Exact](https://img.shields.io/badge/精确度-100%25%20精确%20%7C%20零质量妥协-2E6B5E.svg)](#实测基准与零误差验证)
 [![Full Drop-In](https://img.shields.io/badge/全链条透明加速-13%20族%20Seurat%20%2B%20RDS%20零改代码-4A5568.svg)](#二怎么用两种无缝衔接模式按需选用)
 
 ![FastSC 基准概览](assets/fastsc_benchmark_overview.png)
 *（基于 4.9 万、21.7 万、44 样本 43.4 万与 118 万多脏器人类单细胞队列及 7.39 亿条真实 FASTQ reads 实测；24 物理核 / 48 逻辑核 Intel Xeon Gold 6126 服务器纯 CPU 运行，无需 GPU、零稠密矩阵膨胀、零降采样近似。）*
 
 ---
+
+## v4.0.3 • 可选的 5′ 双端计数引擎
+
+为兼容既有全基因分析，FastSC 加速的 `FindAllMarkers(return.thresh = 1)` 仍保留 p = 1 的行。需要原版严格截断时可用 `Seurat::FindAllMarkers()`。
+
+复现已有 Seurat 分群时，在 `FastSC::fastsc_activate()` 前设置 `options(fastsc.reference_graph = TRUE)`。兼容模式将 `FindNeighbors` 和 `FindClusters` 留给 Seurat，其他已选步骤仍可加速。此设置只影响兼容模式。复核时固定降维输入、软件版本、随机种子和图参数。
+
+Seurat 兼容模式在检出率筛选前将两组原始比例各舍入到三位小数。直接调用 `fastsc_find_markers()` 和 `fastsc_find_all_markers()` 仍按原始比例筛选。`AggregateExpression()` 单列分组遵循 Seurat 的显示名称与顺序，多列和歧义名称交回 Seurat 处理。直接调用 `fastsc_pseudobulk()` 保留原始标签。
+
+需要重复建图时，可在分析前设置 `options(fastsc.stable_neighbors = TRUE)`，使用固定插入顺序构建 HNSW 索引并保留并行查询。这可能增加建图耗时。默认仍并行建索引。同一输入和种子下核实近邻及分群稳定性，近似近邻、聚类和嵌入可能随算法或环境而异。修复了部分非对称稀疏图的边丢失问题，统一了小群投票时使用的原始标签。
+
+双端模式的总量一致性不能保证每个基因都准确。交叉核查高丰度和多重比对基因，以及新增和遗漏的条码。与参考结果差异较大的基因（例如 EEF1A1、RPL10、RPL41、STEAP1B）需要单独核实。
+
+针对正向链的 `10x_5p_pe` 和 `GeneFull_Ex50pAS`，分别判断双端与转录本是否兼容，再合并两端的候选基因。任一碱基质量低于 Q10 的 UMI 不参与分子计数。此模式旨在减少与 Cell Ranger 8 双端计数的差异，比对、条码纠正与细胞判定仍可能不同。默认 R2 模式和原版 STAR 入口保留。
+
+在支持 AVX2 的 Linux x86-64 环境下载 [STAR 2.7.11b 源码包](https://github.com/alexdobin/STAR/archive/refs/tags/2.7.11b.tar.gz)。构建需要 GNU make、GCC/G++、zlib 开发文件、xxd 和 patch。从 FastSC 仓库根目录执行下列命令，使用新的构建目录。
+
+```sh
+bash inst/patches/rebuild.sh STAR-2.7.11b.tar.gz build-pe 4
+build-pe/STAR-2.7.11b-fastsc-pe --fastsc-pe-version
+```
+
+安装 R 包后也可用 `system.file("patches", "rebuild.sh", package="FastSC")` 查找构建脚本。调用 `fastsc_starsolo()` 时指定 `chemistry="10x_5p_pe"`、`pe_mate_rescue=TRUE` 和 `star_bin="build-pe/STAR-2.7.11b-fastsc-pe"`。命令行使用 `--chemistry 10x_5p_pe --pe-mate-rescue --star-bin build-pe/STAR-2.7.11b-fastsc-pe`。若配套引擎已安装在包的 `exec` 目录，可省略路径。缺少引擎或版本不匹配会报错退出。每次运行请使用新目录，程序会记录引擎校验值并保留已有矩阵。
 
 ## v4.0.2 新版提醒
 
@@ -30,7 +52,7 @@
 
 ## v4.0.0 里程碑升级：三大精确无损核心引擎（多核 TRLM UMAP 谱初始化 + 原生 CSR 精确 Traag Leiden + 零侧车单文件自索引标准 gzip RDS）
 
-**v4.0.0** 彻底攻克单细胞 R 生态最后三大单核 CPU 瓶颈——**UMAP 谱初始化**、**Leiden 聚类**与**无侧车便携 `.rds` 极速读盘**，坚守 **100% 数学保真、结果与原版严格对齐**（532/532 单元测试全绿，0 个 `CXXABI_1.3.15` 符号）：
+4.0.0 的基准覆盖 UMAP 谱初始化、Leiden 聚类与单文件 RDS 读写。各步骤的精度指标列在下表。
 
 * **引擎 A — OpenMP 精确模糊图 + 厚重启 Lanczos (TRLM) UMAP 谱初始化（`src/fastsc_spectral.cpp`）**：
   * 多线程 C++17 精确构建 McInnes 2018 / `uwot` 模糊单纯复形图（相对 `uwot` 误差严格 `0.000e+00`，并修复 HNSW float32 余弦自距舍入噪声），解析消去平凡特征向量 $v_0 \propto D^{1/2}\mathbf{1}$ 后用多核 TRLM 求解归一化拉普拉斯 $L = I - D^{-1/2} W D^{-1/2}$ 并逐个验证显式残差（$\|Lv_k - \lambda_k v_k\|_2 < 10^{-5}$），随后将精确图与谱初值直交 `uwot::optimize_graph_layout()`，且默认开启**精确 `pow()`**（`approx_pow = FALSE`, `batch = TRUE`）。
@@ -59,7 +81,7 @@
 | **`UCell`（20 通路，原版 8 核 vs 24 核）** | `956.08 s` *(15.9m)* | `4.56 s` | **`6.11 s`** | **`156.6×`** | `0.75×` | **`max \|diff\| = 0.000e+00`**，**`Pearson r = 1.0000000000`** |
 | **`AggregateExpression`（Pseudobulk 计数）** | `34.45 s` | `7.31 s` | **`2.54 s`** | **`13.6×`** | **`2.88×`** | **`max \|diff\| = 0.000e+00`**（整数比特级一致） |
 | **`FindMarkers`（双群 `logfc=0` 全基因）** | `138.53 s` | `10.76 s` | **`10.38 s`** | **`13.3×`** | `1.04×` | **`max \|dFC\| = 4.60e-14`** (`r = 1.00000000`)，`max \|dp\| = 1.41e-5` |
-| **8 项核心合计墙钟耗时** | **`4,871.37 s` (81.2 分钟)** | **`475.64 s` (7.9 分钟)** | **`179.89 s` (3.0 分钟)** | **`27.1×`** | **`2.64×`** | **全 8 项严格对齐原版结果** |
+| **8 项核心合计墙钟耗时** | **`4,871.37 s` (81.2 分钟)** | **`475.64 s` (7.9 分钟)** | **`179.89 s` (3.0 分钟)** | **`27.1×`** | **`2.64×`** | **各项指标见上，含两种聚类设置** |
 
 #### 表 B：全 10 步端到端完整流程三方对比（`30,708 × 46,894` 细胞，`3.60 GB` 原始对象 / `760 MB` 标准 `.rds`）
 
@@ -76,7 +98,7 @@
 | `FindAllMarkers` (`logfc=0`, 12 群) | `609.66 s` | `3.16 s` | **`3.38 s`** | **`180.4×`** | `0.94×` | **`max \|dFC\| = 2.98e-14`**，`r = 1.0000000` |
 | `UCell`（20 通路） | `189.84 s` | `0.39 s` | **`1.01 s`** | **`188.9×`** | — | **`max \|diff\| = 0.000e+00`**，`r = 1.00000000` |
 | `AggregateExpression`（计数） | `5.04 s` | `0.80 s` | **`0.98 s`** | **`5.1×`** | — | **`max \|diff\| = 0.000e+00`** |
-| **10 步全流程合计墙钟耗时** | **`1,332.02 s` (22.2 分钟)** | **`59.60 s`** | **`35.30 s`** | **`37.7×`** | **`1.69×`** | **全 10 项严格对齐原版结果** |
+| **10 步全流程合计墙钟耗时** | **`1,332.02 s` (22.2 分钟)** | **`59.60 s`** | **`35.30 s`** | **`37.7×`** | **`1.69×`** | **各项指标见上，含两种聚类设置** |
 
 ---
 

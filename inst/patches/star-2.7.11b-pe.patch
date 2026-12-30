@@ -1,0 +1,191 @@
+--- a/source/STAR.cpp
++++ b/source/STAR.cpp
+@@ -58,4 +58,9 @@
+ int main(int argInN, char *argIn[])
+ {
++    if (argInN==2 && strcmp(argIn[1],"--fastsc-pe-version")==0) {
++        std::cout << "FastSC-PE-4.0.3" << std::endl;
++        return 0;
++    }
++
+     // If no argument is given, or the first argument is either '-h' or '--help', run usage()
+     if (argInN == 1)
+--- a/source/Transcriptome_alignExonOverlap.cpp
++++ b/source/Transcriptome_alignExonOverlap.cpp
+@@ -1,2 +1,6 @@
++#include <string>
++#include <cstdlib>
++#include <iterator>
++#include <algorithm>
+ #include "Transcriptome.h"
+ #include "ReadAlign.h"
+@@ -10,4 +14,87 @@
+ void Transcriptome::alignExonOverlap(uint nA, Transcript **aAll, int32 strandType, ReadAnnotFeature &annFeat)
+ {
++    // Use the sense gene sets of the two aligned mates. Prefer compatible
++    // transcripts over partial exonic and intronic hits, on either strand.
++    static const bool fastscPE = [] {
++        const char *s = std::getenv("FASTSC_PE_MATE_RESCUE");
++        return s && std::string(s) == "1";
++    }();
++    if (fastscPE && P.readNmates==2 && strandType==0 && nTr>0 && nA>0) {
++        struct Block { uint64_t lo, hi; }; // inclusive coordinates
++        struct End {
++            vector<Block> blocks;
++            set<uint32> genes;
++            bool exonic=false, compatible=false;
++        };
++        annFeat.fAlign.clear();
++        annFeat.fAlign.resize(nA);
++        annFeat.fSet.clear();
++        bool exonic=false, intronic=false, antiExon=false;
++        for (uint32 ia=0; ia<nA; ++ia) {
++            const Transcript &a=*aAll[ia];
++            if (a.nExons<2 || a.exons[0][EX_iFrag]==a.exons[a.nExons-1][EX_iFrag])
++                continue;
++            End ends[2];
++            for (uint i=0; i<a.nExons; ++i) {
++                auto &blocks=ends[a.exons[i][EX_iFrag]==a.exons[0][EX_iFrag] ? 0:1].blocks;
++                const uint64_t lo=a.exons[i][EX_G], hi=lo+a.exons[i][EX_L]-1;
++                if (blocks.empty() || a.canonSJ[i-1]>=0 || a.sjAnnot[i-1]==1)
++                    blocks.push_back({lo,hi});
++                else
++                    blocks.back().hi=hi;
++            }
++            for (auto &end: ends) {
++                const auto lo=end.blocks.front().lo, hi=end.blocks.back().hi;
++                const auto it=std::upper_bound(trS,trS+nTr,hi);
++                for (int64_t j=it-trS-1; j>=0; --j) {
++                    if (trE[j]>=lo) {
++                        const auto ex=exSE+2*trExI[j];
++                        const bool inside=lo>=trS[j] && hi<=trE[j];
++                        const bool sense=(a.Str+1)==trStr[j];
++                        uint32 cursor=0;
++                        bool exon=true, tx=inside;
++                        for (size_t k=0; k<end.blocks.size(); ++k) {
++                            const auto &b=end.blocks[k];
++                            const auto previous=cursor;
++                            while (cursor<trExN[j] && trS[j]+ex[2*cursor+1]<=b.lo) ++cursor;
++                            if (cursor==trExN[j]) {exon=false; break;}
++                            const uint64_t start=trS[j]+ex[2*cursor], stop=trS[j]+ex[2*cursor+1];
++                            // Use the segment end (exclusive) and indexed exon end.
++                            const auto left=std::max<uint64_t>(b.lo,start);
++                            const auto right=std::min<uint64_t>(b.hi+1,stop);
++                            if (left>=right || 2*(right-left)<b.hi-b.lo+1) {exon=false; break;}
++                            if (b.lo<start || b.hi>stop ||
++                                (k>0 && (cursor!=previous+1 || b.lo!=start)) ||
++                                (k+1<end.blocks.size() && b.hi!=stop)) tx=false;
++                        }
++                        tx=tx && exon;
++                        if (tx && !end.compatible) {
++                            end.compatible=true;
++                            end.genes.clear();
++                        }
++                        if (sense && (tx || (!end.compatible && (inside || exon))))
++                            end.genes.insert(trGene[j]);
++                        end.exonic |= exon;
++                    }
++                    if (trEmax[j]<lo) break;
++                }
++                exonic |= end.exonic && !end.genes.empty();
++                antiExon |= end.exonic && end.genes.empty();
++                intronic |= !end.exonic && !end.genes.empty();
++            }
++            const auto &x=ends[0].genes, &y=ends[1].genes;
++            auto &genes=annFeat.fAlign[ia];
++            if (x.empty()) genes=y;
++            else if (y.empty()) genes=x;
++            else std::set_intersection(x.begin(),x.end(),y.begin(),y.end(),
++                                       std::inserter(genes,genes.end()));
++            annFeat.fSet.insert(genes.begin(),genes.end());
++        }
++        using OT=ReadAnnotFeature::overlapTypes;
++        annFeat.ovType=exonic ? OT::exonic50p : intronic ? OT::intronic :
++                       antiExon ? OT::exonic50pAS : OT::intergenic;
++        return;
++    }
++
+     struct GeneStrOverlapAlign {
+         uint32 g;
+--- a/source/SoloReadFeature_record.cpp
++++ b/source/SoloReadFeature_record.cpp
+@@ -1,2 +1,4 @@
++#include <string>
++#include <cstdlib>
+ #include "SoloReadFeature.h"
+ #include "serviceFuns.cpp"
+@@ -72,4 +74,27 @@
+     reFe.indAnnotTr = 0;    
+ 
++    static const bool fastscPE = [] {
++        const char *s = std::getenv("FASTSC_PE_MATE_RESCUE");
++        return s && std::string(s) == "1";
++    }();
++    if (fastscPE && P.readNmates==2 && pSolo.strand==0 &&
++        featureType==SoloFeatureTypes::GeneFull_Ex50pAS &&
++        pSolo.type==pSolo.SoloTypes::CB_UMI_Simple && pSolo.CBtype.type==1) {
++        // Keep alignment and CB information but exclude low-quality UMIs.
++        for (const unsigned char quality: soloBar.umiQual) {
++            if (quality>=43) continue; // Q10, Phred+33
++            if (readInfoYes || pSolo.readStatsYes[featureType]) {
++                const auto count=readAnnot.annotFeatures[featureType].fSet.size();
++                if (count==1) readFlag.setBit(readFlag.featureU);
++                if (count>1) readFlag.setBit(readFlag.featureM);
++                const auto raw=soloBar.umiB;
++                soloBar.umiB=(uint32)-1;
++                outputReadCB(streamReads,iRead,-1,soloBar,reFe,readAnnot,readFlag);
++                soloBar.umiB=raw;
++            }
++            return;
++        }
++    }
++
+     uint32 nFeat=0; //number of features in this read (could be >1 for SJs)
+     if (nTr==0) {//unmapped
+--- a/source/SoloFeature_collapseUMIall.cpp
++++ b/source/SoloFeature_collapseUMIall.cpp
+@@ -1,2 +1,4 @@
++#include <string>
++#include <cstdlib>
+ #include "SoloFeature.h"
+ #include "streamFuns.h"
+@@ -30,4 +32,11 @@
+ void SoloFeature::collapseUMIperCB(uint32 iCB, vector<uint32> &umiArray, vector<uint32> &gID,  vector<uint32> &gReadS)
+ {
++    static const bool fastscPE = [] {
++        const char *s = std::getenv("FASTSC_PE_MATE_RESCUE");
++        return s && std::string(s) == "1";
++    }();
++    const bool peSupport=fastscPE && P.readNmates==2 && pSolo.strand==0 &&
++        featureType==SoloFeatureTypes::GeneFull_Ex50pAS;
++
+ 
+     uint32 *rGU=rCBp[iCB];
+@@ -143,4 +152,10 @@
+                 
+             for (uint64 iu=0; iu<nU0*umiArrayStride; iu+=umiArrayStride) {//just fill the umiGeneMapCount - will calculate UMI counts later
++                // Decide cross-gene ownership after one support vote per
++                // correction edge. Full support is still used for final counts.
++                if (peSupport && umiArray[iu]!=umiArray[iu+2]) {
++                    --umiGeneMapCount0[umiArray[iu]][iG];
++                    ++umiGeneMapCount0[umiArray[iu+2]][iG];
++                }
+                 umiGeneMapCount[umiArray[iu+2]][iG]+=umiArray[iu+1];//this sums read counts over UMIs that were collapsed
+             };
+@@ -212,5 +227,6 @@
+                        
+             uint32 maxu=0, maxg=-1;
+-            for (const auto &ig : iu.second) {
++            const auto &votes=peSupport ? umiGeneMapCount0.at(iu.first) : iu.second;
++            for (const auto &ig : votes) {
+                 if (ig.second>maxu) {
+                     maxu=ig.second;
+@@ -224,5 +240,7 @@
+                 continue; //this umi is not counted for any gene, because two genes have the same read count for this UMI
+             
+-            for (const auto &ig : umiGeneMapCount0[iu.first]) {//check that this umi/gene had also top count for uncorrected umis
++            if (peSupport) {
++                if (!iu.second.count(maxg)) continue;
++            } else for (const auto &ig : umiGeneMapCount0[iu.first]) {//check that this umi/gene had also top count for uncorrected umis
+                 if (ig.second>umiGeneMapCount0[iu.first][maxg]) {
+                     maxg=-1;

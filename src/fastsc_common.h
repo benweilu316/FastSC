@@ -21,6 +21,23 @@
 
 namespace fastsc {
 
+// Equal triangle counts alone do not prove symmetry. For sorted CSC, scan
+// each transpose column once. The caller has already counted positive edges.
+inline bool mirrored_positive_edges(int n, const int* p, const int* i, const double* x) {
+  std::vector<int> cursor(p, p + n);
+  for (int col = 0; col < n; ++col) {
+    for (int k = p[col]; k < p[col + 1] && i[k] < col; ++k) {
+      if (!(x[k] > 0.0) || !std::isfinite(x[k])) continue;
+      const int row = i[k];
+      int& pos = cursor[row];
+      while (pos < p[row + 1] && i[pos] < col) ++pos;
+      if (pos == p[row + 1] || i[pos] != col || x[pos] != x[k]) return false;
+      ++pos;
+    }
+  }
+  return true;
+}
+
 // Format byte count into compact human-readable string (e.g. "3.77 GB", "512.0 MB")
 inline std::string format_bytes(double b) {
   char buf[48];

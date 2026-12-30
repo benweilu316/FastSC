@@ -1,20 +1,42 @@
 # FastSC
 
-**A Standalone Compiled R Package (C++17 / OpenMP) for End-to-End, Zero-Dense, 100% Exact Acceleration of Single-Cell RNA-seq — From Raw FASTQ Alignment to Million-Cell Atlas Analysis & Instant RDS I/O.**
+**FastSC is a C++17 and OpenMP R package for single-cell RNA-seq I/O, quantification, clustering and differential expression.**
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 4.0.2](https://img.shields.io/badge/Version-4.0.2-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.3](https://img.shields.io/badge/Version-4.0.3-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
-[![Zero-Dense Exact](https://img.shields.io/badge/Accuracy-100%25%20Exact%20%7C%20Zero%20Quality%20Loss-2E6B5E.svg)](#verified-benchmarks)
 [![Full Drop-In](https://img.shields.io/badge/Seurat%20Drop--In-13%20Families%20%7C%20Seurat%20v4%2Fv5-4A5568.svg)](#two-ways-to-use-seamless-seurat-integration)
 
 ![FastSC Benchmark Overview](assets/fastsc_benchmark_overview.png)
 *(Verified on 49k, 217k, 434k [44-sample], and 1.18M [165-sample, 2.86B non-zeros] human single-cell cohorts plus 739M FASTQ reads on a 24-physical-core / 48-thread Intel Xeon Gold 6126 CPU server — zero GPU required, zero dense coercion, zero downsampling.)*
 
 ---
+
+## v4.0.3 • Optional 5′ paired-end engine
+
+For backward compatibility, FastSC's accelerated `FindAllMarkers(return.thresh = 1)` retains rows with p = 1. Use `Seurat::FindAllMarkers()` if you require the original strict cutoff.
+
+To reproduce a Seurat graph on fixed embeddings, use `options(fastsc.reference_graph = TRUE)` before `FastSC::fastsc_activate()`. This leaves `FindNeighbors` and `FindClusters` to Seurat and keeps other selected accelerators enabled. It applies only to the drop-in layer. Reuse the same inputs, seeds, versions and graph parameters for comparisons.
+
+In Seurat drop-in mode, marker tests round each detection fraction to three decimals before filtering. Direct calls to `fastsc_find_markers()` and `fastsc_find_all_markers()` retain full-precision filtering. Single-column aggregation follows Seurat display names and factor order. Compound or ambiguous labels use Seurat. Native `fastsc_pseudobulk()` retains raw labels.
+
+For repeatable neighbor graphs, set `options(fastsc.stable_neighbors = TRUE)` before analysis. This serializes HNSW insertion and keeps queries parallel. Indexing may take longer. Parallel insertion remains the default. Approximate neighbors, partitions and embeddings can vary across algorithms or environments. This release also preserves unmatched edges in asymmetric graphs and uses the original labels throughout small-cluster voting.
+
+Check gene-level differences and cell calls separately from total counts with the PE engine. Abundant genes and ambiguous alignments can show substantial differences from the reference. Review outliers such as EEF1A1, RPL10, RPL41 and STEAP1B before interpreting them.
+
+For `10x_5p_pe` with forward-strand `GeneFull_Ex50pAS`, FastSC can annotate both mapped mates independently, prefer transcript-compatible alignments and reconcile their gene sets. It excludes low-quality UMIs (any base below Q10) from molecular counts. This mode targets agreement with Cell Ranger 8 paired-end gene counting. Alignment, barcode correction and cell calling can still differ. The default R2 mode and stock STAR command remain available unchanged.
+
+On Linux x86-64 with AVX2, download the [STAR 2.7.11b source archive](https://github.com/alexdobin/STAR/archive/refs/tags/2.7.11b.tar.gz). The build needs GNU make, GCC/G++, zlib development files, xxd and patch. From the FastSC repository root, use a new build directory.
+
+```sh
+bash inst/patches/rebuild.sh STAR-2.7.11b.tar.gz build-pe 4
+build-pe/STAR-2.7.11b-fastsc-pe --fastsc-pe-version
+```
+
+The same script is available after installation via `system.file("patches", "rebuild.sh", package="FastSC")`. Set `chemistry="10x_5p_pe"`, `pe_mate_rescue=TRUE` and `star_bin="build-pe/STAR-2.7.11b-fastsc-pe"` in `fastsc_starsolo()`. The shell equivalents are `--chemistry 10x_5p_pe --pe-mate-rescue --star-bin build-pe/STAR-2.7.11b-fastsc-pe`. A matching companion installed in the package's `exec` directory can be used without specifying the path. Missing or incompatible engines stop the run. Use a fresh output directory for each run. The wrapper records the engine checksum and protects prior matrices.
 
 ## v4.0.2 update notices
 
@@ -30,7 +52,7 @@ The performance results below cover v4.0.0 and earlier releases.
 
 ## What Is New in v4.0.0? (3 Lossless Exact Engines: OpenMP TRLM UMAP Spectral Init + Native CSR Exact Traag Leiden + Single-File Self-Indexed Standard Gzip RDS)
 
-**v4.0.0** breaks the last three single-threaded CPU bottlenecks in single-cell R workflows — **UMAP spectral initialization**, **Leiden clustering**, and **sidecar-free portable `.rds` reading** — with **100% mathematical fidelity** (532/532 unit tests passing, zero `CXXABI_1.3.15` ABI symbols):
+The v4.0.0 benchmarks cover UMAP spectral initialization, Leiden clustering and single-file RDS I/O. See the individual accuracy metrics in the tables below.
 
 * **Module A — OpenMP Exact Fuzzy Simplicial Set & Thick-Restart Lanczos UMAP Spectral Init (`src/fastsc_spectral.cpp`)**:
   * Builds the exact McInnes 2018 / `uwot` fuzzy simplicial set in OpenMP C++17 (`max |diff| = 0.000e+00` vs `uwot::fuzzy_simplicial_set`, fixing float32 cosine self-distance rounding noise) and solves the normalized Laplacian $L = I - D^{-1/2} W D^{-1/2}$ via multi-threaded Thick-Restart Lanczos with analytic deflation of the trivial eigenvector $v_0 \propto D^{1/2}\mathbf{1}$ and explicit residual check ($\|Lv_k - \lambda_k v_k\|_2 < 10^{-5}$), then hands graph + spectral coordinates directly to `uwot::optimize_graph_layout()` with **exact `pow()`** (`approx_pow = FALSE`, `batch = TRUE`).
@@ -59,7 +81,7 @@ The performance results below cover v4.0.0 and earlier releases.
 | **`UCell` (20 Signatures, 8T Vanilla vs 24T)** | `956.08 s` *(15.9m)* | `4.56 s` | **`6.11 s`** | **`156.6×`** | `0.75×` | **`max \|diff\| = 0.000e+00`**, **`Pearson r = 1.0000000000`** |
 | **`AggregateExpression` (Pseudobulk Counts)** | `34.45 s` | `7.31 s` | **`2.54 s`** | **`13.6×`** | **`2.88×`** | **`max \|diff\| = 0.000e+00`** (bit-exact integers) |
 | **`FindMarkers` (2-Group, `logfc=0`, GSEA)** | `138.53 s` | `10.76 s` | **`10.38 s`** | **`13.3×`** | `1.04×` | **`max \|dFC\| = 4.60e-14`** (`r = 1.00000000`), `max \|dp\| = 1.41e-5` |
-| **8-Step Total Wall Time** | **`4,871.37 s` (81.2 min)** | **`475.64 s` (7.9 min)** | **`179.89 s` (3.0 min)** | **`27.1×`** | **`2.64×`** | **100% lossless exact parity across all 8 stages** |
+| **8-Step Total Wall Time** | **`4,871.37 s` (81.2 min)** | **`475.64 s` (7.9 min)** | **`179.89 s` (3.0 min)** | **`27.1×`** | **`2.64×`** | **Sum includes two clustering configurations** |
 
 #### B. Full 10-Stage End-to-End Pipeline (`30,708 × 46,894` Cells, `3.60 GB` Raw / `760 MB` Standard `.rds`)
 
@@ -76,7 +98,7 @@ The performance results below cover v4.0.0 and earlier releases.
 | `FindAllMarkers` (`logfc=0`, 12 clusters) | `609.66 s` | `3.16 s` | **`3.38 s`** | **`180.4×`** | `0.94×` | **`max \|dFC\| = 2.98e-14`**, `r = 1.0000000` |
 | `UCell` (20 signatures) | `189.84 s` | `0.39 s` | **`1.01 s`** | **`188.9×`** | — | **`max \|diff\| = 0.000e+00`**, `r = 1.00000000` |
 | `AggregateExpression` (counts) | `5.04 s` | `0.80 s` | **`0.98 s`** | **`5.1×`** | — | **`max \|diff\| = 0.000e+00`** |
-| **10-Step Full Pipeline Total** | **`1,332.02 s` (22.2m)** | **`59.60 s`** | **`35.30 s`** | **`37.7×`** | **`1.69×`** | **100% lossless exact parity** |
+| **10-Step Full Pipeline Total** | **`1,332.02 s` (22.2m)** | **`59.60 s`** | **`35.30 s`** | **`37.7×`** | **`1.69×`** | **See individual metrics above** |
 
 ---
 

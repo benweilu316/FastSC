@@ -90,7 +90,8 @@ List fast_snn_from_knn_cpp(const IntegerMatrix& knn_idx,
     int local_done = 0;
 
 #ifdef _OPENMP
-    #pragma omp for schedule(dynamic, 256)
+    // Thread buffers are concatenated by thread id. Keep rows in global order.
+    #pragma omp for schedule(static)
 #endif
     for (int u = 0; u < N; ++u) {
       int deg_u = row_deg[u];
@@ -582,7 +583,7 @@ IntegerVector fast_group_singletons_cpp(const S4& snn_mat,
                                         bool relabel = true) {
   IntegerVector dims = snn_mat.slot("Dim");
   int N = dims[0];
-  if (dims[1] != N) stop("snn_mat must be a square dgCMatrix");
+  if (N < 0 || dims[1] != N) stop("snn_mat must be a square dgCMatrix");
   if (clusters.size() != N) stop("clusters length must equal nrow(snn_mat)");
 
   std::vector<int> cl_vec(N);
@@ -970,7 +971,7 @@ List fast_louvain_cpp(const S4& snn_mat,
                       bool show_progress = false) {
   IntegerVector dims = snn_mat.slot("Dim");
   int N = dims[0];
-  if (dims[1] != N) stop("snn_mat must be a square dgCMatrix");
+  if (N < 0 || dims[1] != N) stop("snn_mat must be a square dgCMatrix");
   int R_cnt = resolutions.size();
   if (R_cnt < 1) stop("resolutions must be non-empty");
   if (n_start < 1) n_start = 1;
@@ -989,7 +990,10 @@ List fast_louvain_cpp(const S4& snn_mat,
   // Inspect upper vs lower triangle once (handles symmetric, upper/lower triangular, and asymmetric graphs)
   int64_t cnt_up = 0, cnt_lo = 0;
   for (int j = 0; j < N; ++j) {
+    if (cp[j + 1] < cp[j] || cp[j + 1] > cp[N]) stop("Invalid CSC column pointers");
     for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
+      if (ci[idx] < 0 || ci[idx] >= N || (idx > cp[j] && ci[idx] <= ci[idx - 1]))
+        stop("Invalid CSC row indices");
       if (!std::isfinite(cx[idx]) || cx[idx] <= 0.0) continue;
       int i = ci[idx];
       if (i < j) cnt_up++;
@@ -1003,7 +1007,8 @@ List fast_louvain_cpp(const S4& snn_mat,
   std::vector<double>  deg0(N, 0.0);
   double m2 = 0.0;
 
-  if (cnt_up == 0 || cnt_lo == 0 || cnt_up == cnt_lo) {
+  if (cnt_up == 0 || cnt_lo == 0 ||
+      (cnt_up == cnt_lo && fastsc::mirrored_positive_edges(N, cp, ci, cx))) {
     bool use_upper = (cnt_up > 0) || (cnt_lo == 0);
     for (int j = 0; j < N; ++j) {
       for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {

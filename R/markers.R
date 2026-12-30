@@ -79,6 +79,41 @@ fastsc_find_markers <- function(obj,
                                 continuity_correct = FALSE,
                                 threads = NULL,
                                 progress = NULL) {
+  .fastsc_find_markers(
+    obj = obj,
+    ident.1 = ident.1,
+    ident.2 = ident.2,
+    group.by = group.by,
+    group_vec = group_vec,
+    assay = assay,
+    logfc.threshold = logfc.threshold,
+    min.pct = min.pct,
+    only.pos = only.pos,
+    pseudocount.use = pseudocount.use,
+    fc_mode = fc_mode,
+    min.cells.gene = min.cells.gene,
+    continuity_correct = continuity_correct,
+    threads = threads,
+    progress = progress
+  )
+}
+
+.fastsc_find_markers <- function(obj,
+                                ident.1,
+                                ident.2 = NULL,
+                                group.by = NULL,
+                                group_vec = NULL,
+                                assay = "RNA",
+                                logfc.threshold = 0.0,
+                                min.pct = 0.0,
+                                only.pos = FALSE,
+                                pseudocount.use = 1.0,
+                                fc_mode = c("seurat_v5", "seurat_v4"),
+                                min.cells.gene = 1L,
+                                continuity_correct = FALSE,
+                                threads = NULL,
+                                progress = NULL,
+                                seurat_pct = FALSE) {
   fc_mode <- match.arg(fc_mode)
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
@@ -147,8 +182,15 @@ fastsc_find_markers <- function(obj,
   p_adj_bonf <- pmin(1.0, res$p_val * G)
   p_adj_fdr  <- stats::p.adjust(res$p_val, method = "BH")
 
+  # Seurat's FoldChange rounds detection rates before applying min.pct.
+  # Round the original ratios once. Direct FastSC calls keep full precision.
+  if (seurat_pct) {
+    res$pct.1 <- round(res$pct.1, 3L)
+    res$pct.2 <- round(res$pct.2, 3L)
+  }
   keep <- (pmax(res$pct.1, res$pct.2) >= min.pct) &
     if (isTRUE(only.pos)) (res$avg_log2FC >= logfc.threshold) else (abs(res$avg_log2FC) >= logfc.threshold)
+  if (seurat_pct && isTRUE(only.pos)) keep <- keep & res$avg_log2FC > 0
   if (min.cells.gene > 0L) {
     keep <- keep & ((res$pct.1 > 0) | (res$pct.2 > 0))
   }
@@ -219,6 +261,37 @@ fastsc_find_all_markers <- function(obj,
                                     extra_cols = FALSE,
                                     threads = NULL,
                                     progress = NULL) {
+  .fastsc_find_all_markers(
+    obj = obj,
+    assay = assay,
+    group.by = group.by,
+    group_vec = group_vec,
+    only.pos = only.pos,
+    min.pct = min.pct,
+    logfc.threshold = logfc.threshold,
+    pseudocount.use = pseudocount.use,
+    fc_mode = fc_mode,
+    min.cells.gene = min.cells.gene,
+    extra_cols = extra_cols,
+    threads = threads,
+    progress = progress
+  )
+}
+
+.fastsc_find_all_markers <- function(obj,
+                                    assay = "RNA",
+                                    group.by = NULL,
+                                    group_vec = NULL,
+                                    only.pos = TRUE,
+                                    min.pct = 0.1,
+                                    logfc.threshold = 0.25,
+                                    pseudocount.use = 1.0,
+                                    fc_mode = c("seurat_v5", "seurat_v4"),
+                                    min.cells.gene = 10L,
+                                    extra_cols = FALSE,
+                                    threads = NULL,
+                                    progress = NULL,
+                                    seurat_pct = FALSE) {
   fc_mode <- match.arg(fc_mode)
   counts_list <- fastsc_get_counts_list(obj, assay = assay)
   genes <- attr(counts_list, "genes")
@@ -282,8 +355,15 @@ fastsc_find_all_markers <- function(obj,
     NULL
   }
 
+  # Seurat's FoldChange rounds detection rates before applying min.pct.
+  # Round the original ratios once. Direct FastSC calls keep full precision.
+  if (seurat_pct) {
+    res$pct.1 <- round(res$pct.1, 3L)
+    res$pct.2 <- round(res$pct.2, 3L)
+  }
   keep <- (pmax(res$pct.1, res$pct.2) >= min.pct) &
     if (isTRUE(only.pos)) (res$avg_log2FC >= logfc.threshold) else (abs(res$avg_log2FC) >= logfc.threshold)
+  if (seurat_pct && isTRUE(only.pos)) keep <- keep & res$avg_log2FC > 0
   if (min.cells.gene > 0L) {
     keep <- keep & ((res$pct.1 > 0) | (res$pct.2 > 0))
   }

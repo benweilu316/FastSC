@@ -1,3 +1,15 @@
+# Parallel HNSW insertion order may change with thread scheduling. Optional
+# stable mode serializes insertion only; independent queries stay parallel.
+.fastsc_knn <- function(X, k, distance, M, ef_construction, ef, n_threads, verbose) {
+  stable <- isTRUE(getOption("fastsc.stable_neighbors", FALSE))
+  index <- RcppHNSW::hnsw_build(
+    X = X, distance = distance, M = M, ef = max(ef_construction, k),
+    n_threads = if (stable) 1L else n_threads, verbose = verbose
+  )
+  RcppHNSW::hnsw_search(X = X, ann = index, k = k, ef = max(ef, k),
+                       n_threads = n_threads, verbose = verbose)
+}
+
 #' Fast Integrated Downstream Pipeline (FastHarmony2 + HNSW + SNN + Leiden + UMAP)
 #'
 #' Runs batch integration (native OpenMP Schur-complement [fastsc_harmony()]),
@@ -137,7 +149,7 @@ fastsc_integrate_cluster_umap <- function(obj,
   # 2. Single parallel HNSW-KNN search (shared by SNN clustering AND UMAP!)
   k_use <- min(as.integer(k_nn), max(2L, n_cells - 1L))
   t0 <- proc.time()[3]
-  knn <- RcppHNSW::hnsw_knn(
+  knn <- .fastsc_knn(
     X = use_mat, k = k_use, distance = "euclidean",
     M = 16L, ef_construction = 200L, ef = 100L,
     n_threads = th, verbose = FALSE
@@ -163,9 +175,10 @@ fastsc_integrate_cluster_umap <- function(obj,
     if (min_sz > 1L) {
       small <- tb_names[tb_cnts < min_sz]
       if (length(small) > 0L && length(small) < length(tb_names)) {
-        is_small <- cl %in% small
+        initial <- cl
+        is_small <- initial %in% small
         for (i in which(is_small)) {
-          nb_cl <- cl[knn_idx[i, ]]
+          nb_cl <- initial[knn_idx[i, ]]
           nb_cl <- nb_cl[!(nb_cl %in% small)]
           if (length(nb_cl) > 0L) {
             nt <- base::table(nb_cl)
@@ -192,7 +205,7 @@ fastsc_integrate_cluster_umap <- function(obj,
       n_start          = n_st,
       n_iter           = 10L,
       seed             = as.integer(seed),
-      group_singletons = (as.integer(min_cluster_size) <= 1L),
+      group_singletons = FALSE,
       n_threads        = th,
       show_progress    = show_prog
     )

@@ -111,7 +111,7 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #'
 #' Launches FastSC's bundled `fastsc_align.sh` pipeline combining `STAR-avx2`
 #' (>= 2.7.11), `igzip`/`pigz` high-throughput FASTQ streaming, guarded
-#' `/dev/shm` genome index staging, and exact CellRanger 7/8 intronic/UMI
+#' `/dev/shm` genome index staging, and CellRanger-style intronic/UMI
 #' quantification (`--soloFeatures GeneFull_Ex50pAS`, `EmptyDrops_CR`,
 #' `1MM_CR`, `MultiGeneUMI_CR`).
 #'
@@ -122,7 +122,7 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #' @param whitelist Path to 10X/platform cell barcode whitelist (`.txt` or `.txt.gz`).
 #' @param out_dir Output directory (will contain `filtered_feature_bc_matrix/`).
 #' @param chemistry Library chemistry preset: `"10x_5p_r2"` (default, fastest
-#'   and closest to CellRanger 8 on 10X 5' libraries), `"10x_5p_pe"`,
+#'   in the original benchmark), `"10x_5p_pe"`,
 #'   `"10x_3p_v3"`, `"10x_3p_v2"`, or `"10x_3p_v4"`.
 #' @param threads Integer thread count or `"auto"` (load-aware up to 40).
 #' @param shm_mode `"/dev/shm"` staging policy: `"stage"` (default), `"loadkeep"`, or `"none"`.
@@ -131,6 +131,9 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #' @param keep_bam Logical; emit sorted BAM (default `FALSE` for maximum throughput).
 #' @param features STARsolo feature mode (default `"GeneFull_Ex50pAS"`).
 #' @param star_bin Optional explicit path to `STAR-avx2` / `STAR`.
+#' @param pe_mate_rescue Enable mate-level annotation and UMI checks for 5-prime
+#'   pairs. Requires the companion FastSC 4.0.3 build of STAR 2.7.11b via
+#'   star_bin or in the installed package's exec directory. Default off.
 #' @param barcode_suffix Optional suffix (e.g., `"-1"`) appended to
 #'   `filtered_feature_bc_matrix/barcodes.tsv.gz` for exact CellRanger/VDJ parity
 #'   (default `""`).
@@ -155,8 +158,19 @@ fastsc_starsolo <- function(sample_id,
                             star_bin = NULL,
                             barcode_suffix = "",
                             dry_run = FALSE,
-                            shm_tag = "star_ref") {
+                            shm_tag = "star_ref",
+                            pe_mate_rescue = FALSE) {
   chemistry <- match.arg(chemistry)
+  if (!is.logical(pe_mate_rescue) || length(pe_mate_rescue)!=1L || is.na(pe_mate_rescue))
+    stop("pe_mate_rescue must be TRUE or FALSE")
+  if (pe_mate_rescue) {
+    if (chemistry != "10x_5p_pe" || !identical(features, "GeneFull_Ex50pAS"))
+      stop("pe_mate_rescue requires 10x_5p_pe and GeneFull_Ex50pAS")
+    if (is.null(star_bin))
+      star_bin <- system.file("exec", "STAR-2.7.11b-fastsc-pe", package = "FastSC")
+    if (!is.character(star_bin) || length(star_bin)!=1L || is.na(star_bin) || !nzchar(star_bin))
+      stop("pe_mate_rescue needs the FastSC 4.0.3 PE engine via star_bin")
+  }
   shm_mode <- match.arg(shm_mode)
   shm_tag <- as.character(shm_tag)[1L]
   if (is.na(shm_tag) || !grepl("^[A-Za-z0-9._-]+$", shm_tag)) {
@@ -180,6 +194,7 @@ fastsc_starsolo <- function(sample_id,
     "--shm-tag", shm_tag,
     "--features", features
   )
+  if (pe_mate_rescue) args <- c(args, "--pe-mate-rescue")
   if (isTRUE(keep_shm)) args <- c(args, "--keep-shm")
   if (isTRUE(keep_bam)) args <- c(args, "--keep-bam")
   if (!is.null(star_bin) && nzchar(star_bin)) args <- c(args, "--star-bin", path.expand(star_bin))

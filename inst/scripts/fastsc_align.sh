@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHM_HELPER="${SCRIPT_DIR}/fastsc_shm_stage.sh"
 
 # Defaults
+PE_RESCUE=0
 SAMPLE_ID=""
 R1_FILES=""
 R2_FILES=""
@@ -58,6 +59,7 @@ Options:
   --strand <Forward|Reverse|Unstranded>  Override --soloStrand
   --clip5p <"N1 N2">    Override --clip5pNbases
   --min-free-ram <GB>   Minimum RAM headroom required before staging to /dev/shm (default: 64)
+  --pe-mate-rescue      Use the matching FastSC PE engine for 5-prime paired gene counts
   --barcode-suffix <s>  Optional suffix (e.g. "-1") appended to filtered_feature_bc_matrix/barcodes.tsv.gz
 EOF
   exit 1
@@ -65,6 +67,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --pe-mate-rescue) PE_RESCUE=1; shift ;;
     --id)           SAMPLE_ID="$2"; shift 2 ;;
     --r1)           R1_FILES="$2"; shift 2 ;;
     --r2)           R2_FILES="$2"; shift 2 ;;
@@ -95,6 +98,41 @@ done
 # Validate identifiers against path traversal
 [[ "$SAMPLE_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "[FastSC-Align ERROR] Invalid --id (allowed: A-Za-z0-9._-): $SAMPLE_ID" >&2; exit 1; }
 [[ "$SHM_TAG" =~ ^[A-Za-z0-9._-]+$ ]]   || { echo "[FastSC-Align ERROR] Invalid --shm-tag (allowed: A-Za-z0-9._-): $SHM_TAG" >&2; exit 1; }
+
+# The opt-in switch only works with an explicitly supplied compatible build.
+unset FASTSC_PE_MATE_RESCUE
+if [[ "$PE_RESCUE" == 1 ]]; then
+  if [[ "$CHEMISTRY" != 10x_5p_pe || "$FEATURES" != GeneFull_Ex50pAS || "${STRAND_OVERRIDE:-Forward}" != Forward ]]; then
+    echo "PE mate rescue requires 10x_5p_pe, Forward, GeneFull_Ex50pAS" >&2
+    exit 2
+  fi
+  if [[ -z "$STAR_BIN" ]]; then
+    STAR_BIN="$SCRIPT_DIR/../exec/STAR-2.7.11b-fastsc-pe"
+  fi
+  if [[ ! -x "$STAR_BIN" || ! -f "$STAR_BIN" ]] ||
+     ! pe_version=$("$STAR_BIN" --fastsc-pe-version 2>/dev/null) ||
+     [[ "$pe_version" != "FastSC-PE-4.0.3" ]]; then
+    echo "Supply the FastSC 4.0.3 PE build via --star-bin (see patches/rebuild.sh)." >&2
+    exit 2
+  fi
+  if [[ "$("$STAR_BIN" --version)" != "2.7.11b" ]]; then
+    echo "Unsupported STAR base version" >&2
+    exit 2
+  fi
+  export FASTSC_PE_MATE_RESCUE=1
+fi
+# Lock fresh outputs before staging. Preserve existing or interrupted runs.
+mkdir -p "$OUT_DIR"
+LOCK="$OUT_DIR/.fastsc-align.lock"
+mkdir "$LOCK" || { echo "Busy output directory: $OUT_DIR" >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+for prior in filtered_feature_bc_matrix Solo.out Log.out Log.final.out Log.progress.out \
+             Aligned.sortedByCoord.out.bam SJ.out.tab fastsc_pe_engine.sha256 fastsc_align_summary.tsv; do
+  if [[ -e "$OUT_DIR/$prior" || -L "$OUT_DIR/$prior" ]]; then
+    echo "Choose a fresh output directory. Preserved $prior." >&2
+    exit 2
+  fi
+done
 
 # 1. Detect optimal STAR binary (FASTSC_STAR_BIN -> PATH -> sibling conda envs)
 if [ -z "$STAR_BIN" ]; then
@@ -159,11 +197,11 @@ fi
 
 # 4. High-speed --outTmpDir (SSD > /dev/shm > OUT_DIR)
 FAST_TMP_ROOT="$OUT_DIR"
-if [ -x "$SHM_HELPER" ]; then
-  FAST_TMP_ROOT=$("$SHM_HELPER" detect-fast-tmp 20 "$MIN_FREE_RAM_GB" "$OUT_DIR")
+if [ -r "$SHM_HELPER" ]; then
+  FAST_TMP_ROOT=$(bash "$SHM_HELPER" detect-fast-tmp 20 "$MIN_FREE_RAM_GB" "$OUT_DIR")
 fi
 STAR_TMP="${FAST_TMP_ROOT}/fastsc_startmp_${SAMPLE_ID}_$$"
-rm -rf "$STAR_TMP"
+[[ ! -e "$STAR_TMP" && ! -L "$STAR_TMP" ]] || exit 2
 
 # 5. Handle gzipped whitelist transparently (STARsolo requires plain text whitelist)
 WL_USE="$WHITELIST"
@@ -171,7 +209,7 @@ WL_TMP=""
 if [[ "$WHITELIST" == *.gz ]]; then
   WL_DIR="/dev/shm"
   [ -d "$WL_DIR" ] && [ -w "$WL_DIR" ] || WL_DIR="$FAST_TMP_ROOT"
-  WL_TMP="${WL_DIR}/fastsc_wl_${SAMPLE_ID}_$$.txt"
+  WL_TMP=$(mktemp "$WL_DIR/fastsc_wl_XXXXXXXX")
   if command -v igzip >/dev/null 2>&1; then
     igzip -dc "$WHITELIST" > "$WL_TMP"
   else
@@ -184,8 +222,8 @@ fi
 STAGED_GENOME="$GENOME_DIR"
 GENOME_LOAD_ARG="NoSharedMemory"
 DID_STAGE_SHM="0"
-if [ "$SHM_MODE" = "stage" ] && [ -x "$SHM_HELPER" ]; then
-  STAGED_GENOME=$("$SHM_HELPER" stage "$GENOME_DIR" "$SHM_TAG" "$MIN_FREE_RAM_GB" "$$")
+if [ "$SHM_MODE" = "stage" ] && [ -r "$SHM_HELPER" ]; then
+  STAGED_GENOME=$(bash "$SHM_HELPER" stage "$GENOME_DIR" "$SHM_TAG" "$MIN_FREE_RAM_GB" "$$")
   if [ "$STAGED_GENOME" = "/dev/shm/fastsc_${SHM_TAG}" ]; then
     DID_STAGE_SHM="1"
   fi
@@ -195,11 +233,12 @@ fi
 
 CR_TMP=""
 cleanup() {
+  rmdir "$LOCK" 2>/dev/null || true
   rm -rf "$STAR_TMP" 2>/dev/null || true
   [ -n "$CR_TMP" ] && rm -rf "$CR_TMP" 2>/dev/null || true
   [ -n "$WL_TMP" ] && rm -f "$WL_TMP" 2>/dev/null || true
-  if [ "$DID_STAGE_SHM" = "1" ] && [ "$KEEP_SHM" = "0" ] && [ -x "$SHM_HELPER" ]; then
-    "$SHM_HELPER" release "$SHM_TAG" "$$" || true
+  if [ "$DID_STAGE_SHM" = "1" ] && [ "$KEEP_SHM" = "0" ] && [ -r "$SHM_HELPER" ]; then
+    bash "$SHM_HELPER" release "$SHM_TAG" "$$" || true
   fi
 }
 trap cleanup EXIT
@@ -271,11 +310,11 @@ if [ "$KEEP_BAM" = "1" ]; then
   SAM_ARGS=(--outSAMtype BAM SortedByCoordinate --outBAMsortingThreadN 8 --outSAMattributes NH HI nM AS CR UR CB UB GX GN sS sQ sM)
 fi
 
-mkdir -p "$OUT_DIR"
 PREFIX="${OUT_DIR%/}/"
 
 echo "================================================================"
 echo "[FastSC-Align] Sample     : $SAMPLE_ID"
+echo "[FastSC-Align] PE rescue  : $PE_RESCUE"
 echo "[FastSC-Align] Chemistry  : $CHEMISTRY (Strand=$STRAND_DEF, Features=$FEATURES)"
 echo "[FastSC-Align] STAR Bin   : $STAR_BIN ($("$STAR_BIN" --version))"
 echo "[FastSC-Align] Decomp     : $DECOMP_CMD"
@@ -310,7 +349,7 @@ T_ALIGN=$(date +%s)
 # 8. Package & strictly validate standard CellRanger-compatible filtered_feature_bc_matrix/
 SOLO_FILT="${PREFIX}Solo.out/${FEATURES}/filtered"
 CR_OUT="${PREFIX}filtered_feature_bc_matrix"
-CR_TMP="${PREFIX}filtered_feature_bc_matrix.staging.$$"
+CR_TMP=$(mktemp -d "${PREFIX}filtered_feature_bc_matrix.staging.XXXXXXXX")
 
 if [ ! -d "$SOLO_FILT" ]; then
   echo "[FastSC-Align ERROR] Expected STARsolo filtered output directory missing: $SOLO_FILT" >&2
@@ -323,8 +362,7 @@ for req_raw in barcodes.tsv features.tsv matrix.mtx; do
   fi
 done
 
-rm -rf "$CR_TMP"
-mkdir -p "$CR_TMP"
+
 if command -v pigz >/dev/null 2>&1; then
   GZ_ARR=(pigz -c -p 4 -1)
 elif command -v igzip >/dev/null 2>&1; then
@@ -349,7 +387,7 @@ for req_gz in barcodes.tsv.gz features.tsv.gz matrix.mtx.gz; do
     echo "[FastSC-Align ERROR] Packaged gzip matrix file missing or empty: $gz_path" >&2
     exit 1
   fi
-  uncomp_probe=$(gzip -dc "$gz_path" | head -c 1 | wc -c | tr -dc '0-9')
+  uncomp_probe=$(gzip -dc "$gz_path" | wc -c | tr -dc '0-9')
   if [ "${uncomp_probe:-0}" -lt 1 ]; then
     echo "[FastSC-Align ERROR] Packaged gzip matrix file decompresses to empty payload: $gz_path" >&2
     exit 1
@@ -357,8 +395,8 @@ for req_gz in barcodes.tsv.gz features.tsv.gz matrix.mtx.gz; do
 done
 
 # Atomically swap staged directory into final destination (never leaves stale old matrix on error)
-rm -rf "$CR_OUT"
-mv "$CR_TMP" "$CR_OUT"
+mv -Tn "$CR_TMP" "$CR_OUT"
+if [ -e "$CR_TMP" ]; then echo "Output collision" >&2; exit 2; fi
 CR_TMP=""
 
 T_END=$(date +%s)
@@ -369,4 +407,7 @@ printf "sample_id\tchemistry\tthreads\tdecomp\tshm_mode\talign_sec\ttotal_sec\tm
   "$SAMPLE_ID" "$CHEMISTRY" "$THREADS" "$DECOMP_CMD" "$SHM_MODE" "$ALIGN_SEC" "$TOTAL_SEC" "$CR_OUT" \
   > "$SUM_TMP"
 mv "$SUM_TMP" "${PREFIX}fastsc_align_summary.tsv"
+if [[ "$PE_RESCUE" == 1 ]]; then
+  sha256sum "$STAR_BIN" > "${PREFIX}fastsc_pe_engine.sha256"
+fi
 echo "[FastSC-Align] DONE | align_sec=${ALIGN_SEC}s | total_sec=${TOTAL_SEC}s | matrix=${CR_OUT}"

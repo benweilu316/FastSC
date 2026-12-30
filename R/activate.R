@@ -133,6 +133,11 @@ fastsc_activate <- function(targets = c("Read10X",
     "AggregateExpression", "readRDS", "saveRDS"
   )
   targets <- match.arg(targets, choices = valid_targets, several.ok = TRUE)
+  # Keep upstream graph calls untouched when reproducing a frozen Seurat
+  # analysis. This applies to drop-in activation, not native fast_* APIs.
+  if (isTRUE(getOption("fastsc.reference_graph", FALSE))) {
+    targets <- setdiff(targets, c("FindNeighbors", "FindClusters"))
+  }
 
   # Snapshot pre-activation thread state once so fastsc_deactivate() restores it cleanly (P1-02)
   if (is.null(.fastsc_dropin_state$saved_threads)) {
@@ -561,7 +566,7 @@ fastsc_activate <- function(targets = c("Read10X",
               if (is.null(da) || !nzchar(da)) SeuratObject::DefaultAssay(object) else da
             }
             th <- fastsc_threads(track = "latency", n_cells = n_cells)
-            knn <- RcppHNSW::hnsw_knn(
+            knn <- .fastsc_knn(
               X               = X,
               k               = k_use,
               distance        = annoy.metric,
@@ -587,8 +592,9 @@ fastsc_activate <- function(targets = c("Read10X",
               nn_name  <- paste0(use_assay, "_nn")
               snn_name <- paste0(use_assay, "_snn")
             } else if (length(graph.name) == 1L) {
-              nn_name  <- if (isTRUE(compute.SNN)) paste0(graph.name, "_nn") else graph.name
-              snn_name <- paste0(graph.name, "_snn")
+              # Seurat stores only the first graph when one name is supplied.
+              nn_name <- graph.name
+              compute.SNN <- FALSE
             } else {
               nn_name  <- graph.name[1L]
               snn_name <- graph.name[2L]
@@ -615,6 +621,7 @@ fastsc_activate <- function(targets = c("Read10X",
               idx     = knn$idx,
               dist    = knn$dist,
               metric  = annoy.metric,
+              stable  = isTRUE(getOption("fastsc.stable_neighbors", FALSE)),
               k       = k_use,
               n_cells = n_cells,
               fp      = .fastsc_mat_fingerprint(X)
@@ -694,6 +701,10 @@ fastsc_activate <- function(targets = c("Read10X",
           g_mat <- methods::as(object[[use_graph]], "dgCMatrix")
           n_cells <- ncol(g_mat)
           cells <- colnames(g_mat)
+          if (is.null(cells) || anyNA(cells) || anyDuplicated(cells) ||
+              !identical(cells, rownames(g_mat)) || !all(cells %in% colnames(object))) {
+            stop("Graph row and column names must be identical, unique cell IDs in the object.")
+          }
           th <- fastsc_threads(track = "latency", n_cells = n_cells)
           res_vec <- as.numeric(resolution)
           n_it <- max(1L, as.integer(n.iter))
@@ -851,6 +862,7 @@ fastsc_activate <- function(targets = c("Read10X",
             if (!is.null(cached) &&
                 identical(cached$fp, fp) &&
                 identical(cached$metric, metric) &&
+                identical(cached$stable, isTRUE(getOption("fastsc.stable_neighbors", FALSE))) &&
                 cached$k >= k_use &&
                 cached$n_cells == n_cells) {
               nn_list <- list(
@@ -858,7 +870,7 @@ fastsc_activate <- function(targets = c("Read10X",
                 dist = cached$dist[, seq_len(k_use), drop = FALSE]
               )
             } else {
-              knn <- RcppHNSW::hnsw_knn(
+              knn <- .fastsc_knn(
                 X               = X,
                 k               = k_use,
                 distance        = metric,
@@ -1059,6 +1071,7 @@ fastsc_activate <- function(targets = c("Read10X",
 
       if (can_fast) {
         use_assay <- if (is.null(assay)) SeuratObject::DefaultAssay(object) else assay
+        if (identical(group.by, "ident")) group.by <- NULL
         fast_ok <- .fastsc_is_std_lognorm_assay(object, use_assay) && tryCatch({
           cl <- fastsc_get_counts_list(object, assay = use_assay)
           cells <- attr(cl, "cells")
@@ -1078,7 +1091,8 @@ fastsc_activate <- function(targets = c("Read10X",
 
         if (fast_ok) {
           mc_gene <- if (as.numeric(min.pct) <= 0) 0L else 1L
-          res <- fastsc_find_markers(
+          res <- .fastsc_find_markers(
+            seurat_pct      = TRUE,
             obj             = object,
             ident.1         = ident.1,
             ident.2         = ident.2,
@@ -1189,7 +1203,8 @@ fastsc_activate <- function(targets = c("Read10X",
             ))
           }
           mc_gene <- if (as.numeric(min.pct) <= 0) 0L else 1L
-          res <- fastsc_find_all_markers(
+          res <- .fastsc_find_all_markers(
+            seurat_pct      = TRUE,
             obj             = object,
             assay           = use_assay,
             group.by        = NULL,
@@ -1207,6 +1222,7 @@ fastsc_activate <- function(targets = c("Read10X",
             res$cluster <- droplevels(res$cluster)
           }
           if (!is.null(features)) res <- res[res$gene %in% features, , drop = FALSE]
+          # Preserve FastSC's existing all-genes mode, including p = 1.
           if (is.finite(return.thresh) && return.thresh < 1.0) {
             res <- res[res$p_val < return.thresh, , drop = FALSE]
           }
@@ -1425,15 +1441,33 @@ fastsc_activate <- function(targets = c("Read10X",
           has_counts <- tryCatch({
             length(fastsc_get_counts_list(object, assay = use_assays)) >= 1L
           }, error = function(e) FALSE)
-          if (has_counts) {
-            pb <- if (identical(group.by, "ident")) {
-              fastsc_pseudobulk(object, group_vec = SeuratObject::Idents(object),
-                                assay = use_assays, what = "counts")
-            } else {
-              fastsc_pseudobulk(object, group.by = group.by,
-                                assay = use_assays, sep = "_", what = "counts")
+          # Seurat displays underscores as dashes within each level. Never
+          # rewrite separators joining different metadata variables. Delegate
+          # compound/ambiguous encodings to Seurat instead of merging groups.
+          group <- NULL
+          if (has_counts && length(group.by) == 1L && !is.list(features)) {
+            if (identical(group.by, "ident")) {
+              group <- SeuratObject::Idents(object)
+            } else if (is.character(group.by) && group.by %in% names(object@meta.data)) {
+              group <- object@meta.data[[group.by]]
+              names(group) <- rownames(object@meta.data)
             }
-            mat <- pb$counts
+          }
+          if (!is.null(group) && !anyNA(group) && !anyNA(names(group))) {
+            lev <- levels(as.factor(group))
+            labels <- gsub("_", "-", lev, fixed = TRUE)
+            labels <- ifelse(grepl("^[a-zA-Z]|^\\.[^0-9]", labels), labels, paste0("g", labels))
+            if (length(lev) <= 1L || anyDuplicated(labels) || any(grepl(":", lev, fixed = TRUE)) ||
+                !setequal(lev, as.character(group))) group <- NULL
+          } else {
+            group <- NULL
+          }
+          if (!is.null(group)) {
+            pb <- fastsc_pseudobulk(object, group_vec = group, assay = use_assays, what = "counts")
+            idx <- match(lev, colnames(pb$counts))
+            if (anyNA(idx)) stop("Inconsistent pseudobulk groups for the selected assay")
+            mat <- pb$counts[, idx, drop = FALSE]
+            colnames(mat) <- labels
             if (!is.null(features)) mat <- mat[base::intersect(features, base::rownames(mat)), , drop = FALSE]
             out <- list(methods::as(mat, "dgCMatrix"))
             names(out) <- use_assays
@@ -1447,9 +1481,11 @@ fastsc_activate <- function(targets = c("Read10X",
       fb_args <- list(
         object = object, assays = assays, features = features,
         return.seurat = return.seurat, group.by = group.by,
-        add.ident = add.ident, slot = slot, verbose = verbose
+        add.ident = add.ident, verbose = verbose
       )
-      if (!is.null(layer)) fb_args$layer <- layer
+      if (!identical(use_slot, "counts")) {
+        stop("AggregateExpression requires counts. Use PseudobulkExpression for other layers.")
+      }
       do.call(Seurat::AggregateExpression, c(fb_args, extra_args))
     }
     activated <- c(activated, "AggregateExpression")

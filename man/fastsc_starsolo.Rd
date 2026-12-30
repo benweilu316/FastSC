@@ -20,7 +20,8 @@ fastsc_starsolo(
   star_bin = NULL,
   barcode_suffix = "",
   dry_run = FALSE,
-  shm_tag = "star_ref"
+  shm_tag = "star_ref",
+  pe_mate_rescue = FALSE
 )
 }
 \arguments{
@@ -37,7 +38,7 @@ fastsc_starsolo(
 \item{out_dir}{Output directory (will contain \verb{filtered_feature_bc_matrix/}).}
 
 \item{chemistry}{Library chemistry preset: \code{"10x_5p_r2"} (default, fastest
-and closest to CellRanger 8 on 10X 5' libraries), \code{"10x_5p_pe"},
+in the original benchmark), \code{"10x_5p_pe"},
 \code{"10x_3p_v3"}, \code{"10x_3p_v2"}, or \code{"10x_3p_v4"}.}
 
 \item{threads}{Integer thread count or \code{"auto"} (load-aware up to 40).}
@@ -52,6 +53,12 @@ multi-sample batch reuse (default \code{FALSE}).}
 \item{features}{STARsolo feature mode (default \code{"GeneFull_Ex50pAS"}).}
 
 \item{star_bin}{Optional explicit path to \code{STAR-avx2} / \code{STAR}.}
+
+\item{pe_mate_rescue}{Enable only for \code{10x_5p_pe} with
+\code{GeneFull_Ex50pAS} and the companion patched STAR 2.7.11b.
+Use mate-level annotation and UMI checks. Supply the FastSC 4.0.3 build
+with \code{star_bin} or place it in the installed package's \code{exec} directory.
+Default off. See \code{system.file("patches", "rebuild.sh", package="FastSC")}.}
 
 \item{barcode_suffix}{Optional suffix (e.g., \code{"-1"}) appended to
 \code{filtered_feature_bc_matrix/barcodes.tsv.gz} for exact CellRanger/VDJ parity
@@ -69,7 +76,7 @@ A list with \code{status}, \code{command}, \code{matrix_dir}, and \code{summary_
 \description{
 Launches FastSC's bundled \code{fastsc_align.sh} pipeline combining \code{STAR-avx2}
 (>= 2.7.11), \code{igzip}/\code{pigz} high-throughput FASTQ streaming, guarded
-\verb{/dev/shm} genome index staging, and exact CellRanger 7/8 intronic/UMI
+\verb{/dev/shm} genome index staging, and CellRanger-style intronic/UMI
 quantification (\verb{--soloFeatures GeneFull_Ex50pAS}, \code{EmptyDrops_CR},
 \verb{1MM_CR}, \code{MultiGeneUMI_CR}).
 }

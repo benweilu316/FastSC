@@ -53,7 +53,7 @@ struct LeidenCSR {
 static LeidenCSR build_csr_from_dgc(const S4& snn_mat) {
   IntegerVector dims = snn_mat.slot("Dim");
   int N = dims[0];
-  if (dims[1] != N) stop("snn_mat must be a square dgCMatrix");
+  if (N < 0 || dims[1] != N) stop("snn_mat must be a square dgCMatrix");
 
   LeidenCSR g;
   g.N = N;
@@ -74,7 +74,10 @@ static LeidenCSR build_csr_from_dgc(const S4& snn_mat) {
 
   int64_t cnt_up = 0, cnt_lo = 0;
   for (int j = 0; j < N; ++j) {
+    if (cp[j + 1] < cp[j] || cp[j + 1] > cp[N]) stop("Invalid CSC column pointers");
     for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
+      if (ci[idx] < 0 || ci[idx] >= N || (idx > cp[j] && ci[idx] <= ci[idx - 1]))
+        stop("Invalid CSC row indices");
       if (!std::isfinite(cx[idx]) || cx[idx] <= 0.0) continue;
       int i = ci[idx];
       if (i < j) cnt_up++;
@@ -82,7 +85,8 @@ static LeidenCSR build_csr_from_dgc(const S4& snn_mat) {
     }
   }
 
-  if (cnt_up == 0 || cnt_lo == 0 || cnt_up == cnt_lo) {
+  if (cnt_up == 0 || cnt_lo == 0 ||
+      (cnt_up == cnt_lo && fastsc::mirrored_positive_edges(N, cp, ci, cx))) {
     bool use_upper = (cnt_up > 0) || (cnt_lo == 0);
     for (int j = 0; j < N; ++j) {
       for (int idx = cp[j]; idx < cp[j + 1]; ++idx) {
@@ -172,6 +176,7 @@ static LeidenCSR build_csr_from_edgelist(int N,
                                          const IntegerVector& from1,
                                          const IntegerVector& to1,
                                          const NumericVector& weight) {
+  if (N < 0) stop("n_nodes must be non-negative");
   LeidenCSR g;
   g.N = N;
   g.ptr.assign(N + 1, 0);
@@ -187,6 +192,7 @@ static LeidenCSR build_csr_from_edgelist(int N,
   const double* wp = weight.begin();
 
   for (R_xlen_t e = 0; e < E; ++e) {
+    if (fp[e] == NA_INTEGER || tp[e] == NA_INTEGER) continue;
     int u = fp[e] - 1;
     int v = tp[e] - 1;
     double w = wp[e];
@@ -200,6 +206,7 @@ static LeidenCSR build_csr_from_edgelist(int N,
   g.wt.resize(g.ptr[N]);
   std::vector<int64_t> cur = g.ptr;
   for (R_xlen_t e = 0; e < E; ++e) {
+    if (fp[e] == NA_INTEGER || tp[e] == NA_INTEGER) continue;
     int u = fp[e] - 1;
     int v = tp[e] - 1;
     double w = wp[e];
