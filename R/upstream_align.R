@@ -132,7 +132,7 @@ fastsc_shm_stage <- function(action = c("stage", "release"),
 #' @param features STARsolo feature mode (default `"GeneFull_Ex50pAS"`).
 #' @param star_bin Optional explicit path to `STAR-avx2` / `STAR`.
 #' @param pe_mate_rescue Enable mate-level annotation and UMI checks for 5-prime
-#'   pairs. Requires the companion FastSC 4.0.3 build of STAR 2.7.11b via
+#'   pairs. Requires the companion FastSC 4.0.4 build of STAR 2.7.11b via
 #'   star_bin or in the installed package's exec directory. Default off.
 #' @param barcode_suffix Optional suffix (e.g., `"-1"`) appended to
 #'   `filtered_feature_bc_matrix/barcodes.tsv.gz` for exact CellRanger/VDJ parity
@@ -169,7 +169,7 @@ fastsc_starsolo <- function(sample_id,
     if (is.null(star_bin))
       star_bin <- system.file("exec", "STAR-2.7.11b-fastsc-pe", package = "FastSC")
     if (!is.character(star_bin) || length(star_bin)!=1L || is.na(star_bin) || !nzchar(star_bin))
-      stop("pe_mate_rescue needs the FastSC 4.0.3 PE engine via star_bin")
+      stop("pe_mate_rescue needs the FastSC 4.0.4 PE engine via star_bin")
   }
   shm_mode <- match.arg(shm_mode)
   shm_tag <- as.character(shm_tag)[1L]

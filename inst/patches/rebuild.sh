@@ -24,7 +24,7 @@ if [[ -n "${CONDA_PREFIX:-}" ]];then
 fi
 make -j"$jobs" STAR CXXFLAGSextra="-mavx2"
 test "$(./STAR --version)" = 2.7.11b
-test "$(./STAR --fastsc-pe-version)" = FastSC-PE-4.0.3
+test "$(./STAR --fastsc-pe-version)" = FastSC-PE-4.0.4
 cp STAR ../STAR-2.7.11b-fastsc-pe
 cd ..
 sha256sum STAR-2.7.11b-fastsc-pe > STAR-2.7.11b-fastsc-pe.sha256

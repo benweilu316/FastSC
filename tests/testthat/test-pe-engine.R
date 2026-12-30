@@ -39,3 +39,30 @@ test_that("the PE wrapper fails closed for a mismatched engine", {
   expect_identical(rc, 2L)
   expect_false(dir.exists(out))
 })
+
+test_that("5-prime clipping follows the engine and respects caller overrides", {
+  skip_if_not(identical(Sys.info()[["sysname"]], "Linux"))
+  td <- tempfile("pe-args")
+  dir.create(td)
+  script <- system.file("scripts", "fastsc_align.sh", package="FastSC")
+  fake <- file.path(td, "engine")
+  writeLines(c("#!/bin/sh", 'case "$1" in',
+               "  --fastsc-pe-version) echo FastSC-PE-4.0.4;;",
+               "  --version) echo 2.7.11b;;",
+               '  *) echo "CALL $*"; exit 42;;', "esac"), fake)
+  Sys.chmod(fake, "0755")
+  check <- function(chem, ...) {
+    args <- c(script, "--id", "toy", "--r1", "a.fq", "--r2", "b.fq",
+              "--genome", td, "--whitelist", fake, "--outdir", tempfile(tmpdir=td),
+              "--chemistry", chem, "--threads", "1", "--shm-mode", "none",
+              "--star-bin", fake, ...)
+    log <- suppressWarnings(system2("bash", shQuote(args), stdout=TRUE, stderr=TRUE))
+    expect_identical(attr(log, "status"), 42L)
+    grep("^CALL ", log, value=TRUE)
+  }
+  expect_match(check("10x_5p_pe"), "--clip5pNbases 39 0 ")
+  expect_match(check("10x_5p_pe", "--pe-mate-rescue"), "--clip5pNbases 26 0 ")
+  expect_match(check("10x_5p_pe", "--pe-mate-rescue", "--clip5p", "33 2"),
+               "--clip5pNbases 33 2 ")
+  expect_false(grepl("--clip5pNbases", check("10x_5p_r2")))
+})

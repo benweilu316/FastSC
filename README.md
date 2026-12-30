@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南（含全链条零改动无缝接入教程）](README_CN.md)
 
-[![Version: 4.0.3](https://img.shields.io/badge/Version-4.0.3-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.4](https://img.shields.io/badge/Version-4.0.4-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,7 +15,9 @@
 
 ---
 
-## v4.0.3 • Optional 5′ paired-end engine
+## v4.0.4 • Optional 5′ paired-end engine
+
+For SC5P-PE with mate rescue enabled, trim the 16-base cell barcode and 10-base UMI from R1. Let the aligner handle the next 13 bases. Rebuild the matching companion engine before upgrading. Stock paired mode retains its 39-base trim. An explicit CLI `--clip5p` takes precedence.
 
 For backward compatibility, FastSC's accelerated `FindAllMarkers(return.thresh = 1)` retains rows with p = 1. Use `Seurat::FindAllMarkers()` if you require the original strict cutoff.
 

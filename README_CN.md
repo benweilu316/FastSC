@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文说明与实战指南](README_CN.md)
 
-[![Version: 4.0.3](https://img.shields.io/badge/Version-4.0.3-2B6CB0.svg)](DESCRIPTION)
+[![Version: 4.0.4](https://img.shields.io/badge/Version-4.0.4-2B6CB0.svg)](DESCRIPTION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![R >= 4.1](https://img.shields.io/badge/R-%3E%3D4.1-276DC3.svg)](DESCRIPTION)
 [![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP%20%7C%20SIMD-8C2D3B.svg)](src/)
@@ -15,7 +15,9 @@
 
 ---
 
-## v4.0.3 • 可选的 5′ 双端计数引擎
+## v4.0.4 • 可选的 5′ 双端计数引擎
+
+SC5P-PE 开启双端救援后，R1 只固定剪掉 16 个条码碱基和 10 个 UMI 碱基，后续 13 个碱基由比对器按每对读段决定是否软剪切。升级需重建配套引擎。普通双端模式仍剪去 39 个碱基，命令行显式指定的 `--clip5p` 优先。
 
 为兼容既有全基因分析，FastSC 加速的 `FindAllMarkers(return.thresh = 1)` 仍保留 p = 1 的行。需要原版严格截断时可用 `Seurat::FindAllMarkers()`。
 

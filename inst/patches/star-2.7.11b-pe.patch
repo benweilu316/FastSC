@@ -4,7 +4,7 @@
  int main(int argInN, char *argIn[])
  {
 +    if (argInN==2 && strcmp(argIn[1],"--fastsc-pe-version")==0) {
-+        std::cout << "FastSC-PE-4.0.3" << std::endl;
++        std::cout << "FastSC-PE-4.0.4" << std::endl;
 +        return 0;
 +    }
 +
@@ -19,7 +19,7 @@
 +#include <algorithm>
  #include "Transcriptome.h"
  #include "ReadAlign.h"
-@@ -10,4 +14,87 @@
+@@ -10,4 +14,111 @@
  void Transcriptome::alignExonOverlap(uint nA, Transcript **aAll, int32 strandType, ReadAnnotFeature &annFeat)
  {
 +    // Use the sense gene sets of the two aligned mates. Prefer compatible
@@ -35,6 +35,26 @@
 +            set<uint32> genes;
 +            bool exonic=false, compatible=false;
 +        };
++        // Coarse bounds on sorted transcript starts. Keep the backward
++        // overlap scan intact, including transcripts crossing bin edges.
++        struct Starts {
++            const uint *owner=nullptr;
++            uint32 count=0;
++            vector<uint32> first;
++        };
++        static thread_local Starts bins;
++        const uint shift=14;
++        const uint lastBin=trS[nTr-1] >> shift;
++        if (lastBin<(1U<<20) && (bins.owner!=trS || bins.count!=nTr)) {
++            bins.first.resize(lastBin+2);
++            uint32 pos=0;
++            for (size_t b=0;b<bins.first.size();++b) {
++                while (pos<nTr && (trS[pos]>>shift)<b) ++pos;
++                bins.first[b]=pos;
++            }
++            bins.owner=trS;
++            bins.count=nTr;
++        }
 +        annFeat.fAlign.clear();
 +        annFeat.fAlign.resize(nA);
 +        annFeat.fSet.clear();
@@ -54,7 +74,11 @@
 +            }
 +            for (auto &end: ends) {
 +                const auto lo=end.blocks.front().lo, hi=end.blocks.back().hi;
-+                const auto it=std::upper_bound(trS,trS+nTr,hi);
++                const auto b=hi>>shift;
++                const bool local=lastBin<(1U<<20) && b<=lastBin;
++                const auto it=local ?
++                    std::upper_bound(trS+bins.first[b],trS+bins.first[b+1],hi) :
++                    std::upper_bound(trS,trS+nTr,hi);
 +                for (int64_t j=it-trS-1; j>=0; --j) {
 +                    if (trE[j]>=lo) {
 +                        const auto ex=exSE+2*trExI[j];
@@ -189,3 +213,135 @@
 +            } else for (const auto &ig : umiGeneMapCount0[iu.first]) {//check that this umi/gene had also top count for uncorrected umis
                  if (ig.second>umiGeneMapCount0[iu.first][maxg]) {
                      maxg=-1;
+--- a/source/ReadAlign_stitchPieces.cpp
++++ b/source/ReadAlign_stitchPieces.cpp
+@@ -0,0 +1,2 @@
++#include <cstdlib>
++#include <string>
+@@ -14,25 +16,11 @@
+-    //zero-out winBin
+-    memset(winBin[0],255,sizeof(winBin[0][0])*P.winBinN);
+-    memset(winBin[1],255,sizeof(winBin[0][0])*P.winBinN);
+-
+-
+-//     for (uint iWin=0;iWin<nWall;iWin++) {//zero out winBin
+-//         if (WC[iWin][WC_gStart]<=WC[iWin][WC_gEnd]) {//otherwise the window is dead
+-//             memset(&(winBin[WC[iWin][WC_Str]][WC[iWin][WC_gStart]]),255,sizeof(winBin[0][0])*(WC[iWin][WC_gEnd]-WC[iWin][WC_gStart]+1));
+-//         };
+-// //         for (uint ii=C[iWin][WC_gStart]; ii<WC[iWin][WC_gEnd]; ii++) {
+-// //             winBin[WC[WC_Str]
+-// //         };
+-//     };
+-
+-//     //debug
+-//     for (uint ii=0;ii<P.winBinN;ii++){
+-//         if (winBin[0][ii]!=uintWinBinMax || winBin[1][ii]!=uintWinBinMax) {
+-//             cerr<< "BUG in stitchPieces: ii="<<ii<<"   "<< winBin[0][ii] <<"   "<<winBin[1][ii] <<"   iRead="<<iRead<<"   nW="<<nW<<endl;
+-//             for (uint iWin=0;iWin<nW;iWin++) {
+-//                 cerr <<WC[iWin][WC_gStart]<<"   " <<WC[iWin][WC_gEnd] <<"   "<<WC[iWin][WC_Str] <<endl;
+-//             };
+-//             exit(1);
+-//         };
+-//     };
+-
++    // winBin is initialized by ReadAlign. The paired-end path clears
++    // only touched intervals after the last lookup on each read.
++    static const bool sparseReset = [] {
++        const char *p = std::getenv("FASTSC_PE_MATE_RESCUE");
++        return p && std::string(p) == "1";
++    }();
++    auto fullReset = [&] {
++        memset(winBin[0], 255, sizeof(winBin[0][0])*P.winBinN);
++        memset(winBin[1], 255, sizeof(winBin[0][0])*P.winBinN);
++    };
++    if (!sparseReset) fullReset();
+@@ -123,0 +112 @@
++        if (sparseReset) fullReset();
+@@ -185,0 +175,13 @@
++
++    if (sparseReset) {
++        // The overflow path may have written an untracked window.
++        if (nW != nWall || nWall + 1 >= P.alignWindowsPerReadNmax) {
++            fullReset();
++        } else {
++            for (uint w = 0; w < nWall; ++w) {
++                const uint lo = WC[w][WC_gStart], hi = WC[w][WC_gEnd];
++                if (lo <= hi) memset(winBin[WC[w][WC_Str]] + lo, 255,
++                                     (hi - lo + 1) * sizeof(winBin[0][0]));
++            }
++        }
++    }
+--- a/source/ReadAlign_maxMappableLength2strands.cpp
++++ b/source/ReadAlign_maxMappableLength2strands.cpp
+@@ -0,0 +1,2 @@
++#include <cstdlib>
++#include <string>
+@@ -64,0 +67,20 @@
++
++        // Bound a missing adjacent prefix by the next present prefix.
++        static const bool bounded = [] {
++            const char *p = std::getenv("FASTSC_PE_MATE_RESCUE");
++            return p && std::string(p) == "1";
++        }();
++        if (bounded && !iSA2good && P.pGe.gSAsparseD==1 &&
++            Lind==P.pGe.gSAindexNbases && !(iSA1 & mapGen.SAiMarkNmaskC)) {
++            const uint cur=mapGen.genomeSAindexStart[Lind-1]+ind1;
++            for (uint j=cur+2; j<mapGen.genomeSAindexStart[Lind] && j<=cur+16; ++j) {
++                const uint next=mapGen.SAi[j];
++                if (next & mapGen.SAiMarkAbsentMaskC) continue;
++                const uint end=next & mapGen.SAiMarkNmask;
++                if (end>iSA1 && end<=mapGen.nSA) {
++                    iSA2=end-1;
++                    iSA2good=true;
++                }
++                break;
++            }
++        }
+--- a/source/SoloReadBarcode_getCBandUMI.cpp
++++ b/source/SoloReadBarcode_getCBandUMI.cpp
+@@ -0,0 +1,2 @@
++#include <cstdlib>
++#include <cstdint>
+@@ -30,0 +33,33 @@
++    // Restrict exact searches to one bucket, preserving whitelist indices
++    // and the original quality-aware single-base correction order.
++    static const bool fastCB = [] {
++        const char *p = std::getenv("FASTSC_PE_MATE_RESCUE");
++        return p && std::string(p) == "1";
++    }();
++    struct Directory {
++        const uint64 *wl = nullptr;
++        size_t n = 0;
++        vector<uint32_t> offset;
++    };
++    static thread_local Directory directory;
++    const bool bucketed = fastCB && cbSeq1.size()==16 && cbWL.size()>=65536 &&
++        cbWL.size()<=UINT32_MAX && cbWL.back()<=UINT32_MAX && &cbWL==&pSolo.cbWL;
++    if (bucketed && (directory.wl!=cbWL.data() || directory.n!=cbWL.size())) {
++        directory.offset.resize((1U<<18)+1);
++        uint32_t k=0;
++        for (uint32_t j=0;j<directory.offset.size();++j) {
++            while (k<cbWL.size() && (cbWL[k]>>14)<j) ++k;
++            directory.offset[j]=k;
++        }
++        directory.n=cbWL.size();
++        directory.wl=cbWL.data();
++    }
++    const auto lookupCB = [&](uint64 key) -> int64 {
++        if (!bucketed || key>UINT32_MAX)
++            return binarySearchExact<uint64>(key,cbWL.data(),cbWL.size());
++        const uint32_t j=key>>14;
++        const auto first=directory.offset[j], last=directory.offset[j+1];
++        for (uint32_t k=first;k<last;++k) if (cbWL[k]==key) return k;
++        return -1;
++    };
++
+@@ -36 +71 @@
+-        int64 cbI=binarySearchExact<uint64>(cbB1,cbWL.data(),cbWL.size());
++        int64 cbI=lookupCB(cbB1);
+@@ -54 +89 @@
+-            int64 cbI1=binarySearchExact<uint64>(cbB11,cbWL.data(),cbWL.size());
++            int64 cbI1=lookupCB(cbB11);
+@@ -71 +106 @@
+-                int64 cbI1=binarySearchExact<uint64>(cbB1^(jj<<(ii*2)),cbWL.data(),cbWL.size());
++                int64 cbI1=lookupCB(cbB1^(jj<<(ii*2)));

@@ -111,8 +111,8 @@ if [[ "$PE_RESCUE" == 1 ]]; then
   fi
   if [[ ! -x "$STAR_BIN" || ! -f "$STAR_BIN" ]] ||
      ! pe_version=$("$STAR_BIN" --fastsc-pe-version 2>/dev/null) ||
-     [[ "$pe_version" != "FastSC-PE-4.0.3" ]]; then
-    echo "Supply the FastSC 4.0.3 PE build via --star-bin (see patches/rebuild.sh)." >&2
+     [[ "$pe_version" != "FastSC-PE-4.0.4" ]]; then
+    echo "Supply the FastSC 4.0.4 PE build via --star-bin (see patches/rebuild.sh)." >&2
     exit 2
   fi
   if [[ "$("$STAR_BIN" --version)" != "2.7.11b" ]]; then
@@ -251,7 +251,11 @@ case "$CHEMISTRY" in
     # 10X 5' v2 Paired-End (SC5P-PE): R1 = 16bp CB + 10bp UMI + 13bp TSO + cDNA (sense +); R2 = cDNA (antisense -)
     READ_IN_ARGS=("$R1_FILES" "$R2_FILES")
     STRAND_DEF="${STRAND_OVERRIDE:-Forward}"
-    CLIP_DEF="${CLIP5P_OVERRIDE:-39 0}"
+    # Preserve the template-switch region for paired alignment. STAR
+    # can soft-clip it according to the evidence for each read pair.
+    CLIP_DEF="39 0"
+    if [[ "$PE_RESCUE" == 1 ]]; then CLIP_DEF="26 0"; fi
+    CLIP_DEF="${CLIP5P_OVERRIDE:-$CLIP_DEF}"
     read -r C1 C2 <<< "$CLIP_DEF"
     CHEM_ARGS=(
       --soloType CB_UMI_Simple

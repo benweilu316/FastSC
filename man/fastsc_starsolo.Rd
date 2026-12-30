@@ -56,7 +56,7 @@ multi-sample batch reuse (default \code{FALSE}).}
 
 \item{pe_mate_rescue}{Enable only for \code{10x_5p_pe} with
 \code{GeneFull_Ex50pAS} and the companion patched STAR 2.7.11b.
-Use mate-level annotation and UMI checks. Supply the FastSC 4.0.3 build
+Use mate-level annotation and UMI checks. Supply the FastSC 4.0.4 build
 with \code{star_bin} or place it in the installed package's \code{exec} directory.
 Default off. See \code{system.file("patches", "rebuild.sh", package="FastSC")}.}
 
